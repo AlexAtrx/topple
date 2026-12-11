@@ -599,12 +599,22 @@ class ToppleWorld {
                 val other = if (hit.entityA == entity) hit.entityB else hit.entityA
                 ringBell(other?.getName().orEmpty())
             }
+        // A recording is released together with its last player unless it is made global. Without
+        // that the bell rang once and was silent ever after.
         if (bellSound == null) {
             bellSound =
-                runCatching { AudioResource.load("bell", "asset://audio/bell.wav", LoadType.FROM_ASSETS) }
+                runCatching {
+                        AudioResource.load("bell", "asset://audio/bell.wav", LoadType.FROM_ASSETS).apply { toGlobal() }
+                    }
                     .onFailure { Log.w(TAG, "the bell has no sound", it) }
                     .getOrNull()
         }
+        bellRing =
+            bellSound?.let { sound ->
+                runCatching { entity.prepareAudio(sound) }
+                    .onFailure { Log.w(TAG, "the bell's sound could not be made ready", it) }
+                    .getOrNull()
+            }
     }
 
     /** Something touched the bell. The first touch of a run by one of the pieces is the win. */
@@ -613,13 +623,14 @@ class ToppleWorld {
         if (!by.startsWith(DOMINO_PREFIX)) return
         bellRangAfter = runSeconds
         bellSwell = BELL_SWELL_SECONDS
-        Log.i(TAG, "bell rang after ${"%.2f".format(runSeconds)} s, struck by $by")
-        val sound = bellSound ?: return
-        runCatching {
-                bellRing?.close()
-                bellRing = bell?.playAudio(sound)
-            }
-            .onFailure { Log.w(TAG, "could not play the bell", it) }
+        val heard =
+            runCatching {
+                    val ring = bellRing
+                    ring != null && ring.stop().let { ring.play() }
+                }
+                .onFailure { Log.w(TAG, "could not play the bell", it) }
+                .getOrDefault(false)
+        Log.i(TAG, "bell rang after ${"%.2f".format(runSeconds)} s, struck by $by, sound ${if (heard) "started" else "FAILED"}")
     }
 
     /** The bell swells for a moment when it rings, so the win is seen as well as heard. */

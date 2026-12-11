@@ -13,25 +13,33 @@ RATE = 48000
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app", "src", "main", "assets", "audio")
 
 
-def write(name, samples):
-    """Writes mono 16-bit samples, scaled so the loudest one sits a little below full scale."""
+def write(name, samples, push=1.0):
+    """Writes mono 16-bit samples at nearly full scale.
+
+    push above 1 squeezes the loud parts first, so the sound as a whole comes out louder than
+    its highest peak alone would allow.
+    """
     peak = max(abs(s) for s in samples) or 1.0
+    shaped = [math.tanh(s / peak * push) for s in samples]
+    peak = max(abs(s) for s in shaped) or 1.0
     path = os.path.join(OUT, name)
     with wave.open(path, "wb") as out:
         out.setnchannels(1)
         out.setsampwidth(2)
         out.setframerate(RATE)
-        out.writeframes(b"".join(struct.pack("<h", int(s / peak * 0.8 * 32767)) for s in samples))
-    print(f"{name}: {len(samples) / RATE:.2f} s")
+        out.writeframes(b"".join(struct.pack("<h", int(s / peak * 0.97 * 32767)) for s in shaped))
+    loudness = math.sqrt(sum((s / peak) ** 2 for s in shaped) / len(shaped))
+    print(f"{name}: {len(samples) / RATE:.2f} s, average level {20 * math.log10(loudness):.1f} dB")
 
 
 def bell(pitch=1568.0, seconds=1.8):
     """A small struck bell: a few partials that are not whole multiples, the high ones dying first."""
     partials = [  # (multiple of the pitch, loudness, seconds to fade to about a third)
-        (1.0, 1.0, 0.55),
-        (1.004, 0.5, 0.50),  # slightly off, so the note shimmers
-        (2.76, 0.45, 0.28),
-        (5.40, 0.22, 0.14),
+        (0.5, 0.35, 0.60),  # a hum an octave down gives it body
+        (1.0, 1.0, 0.60),
+        (1.004, 0.5, 0.55),  # slightly off, so the note shimmers
+        (2.76, 0.45, 0.30),
+        (5.40, 0.22, 0.15),
         (8.93, 0.10, 0.07),
     ]
     noise = random.Random(7)
@@ -45,15 +53,25 @@ def bell(pitch=1568.0, seconds=1.8):
     return samples
 
 
-def clack(seed, pitch=1.0, seconds=0.07):
-    """One domino hitting another: a burst of noise ringing briefly in a small hard block."""
+def clack(seed, pitch=1.0, seconds=0.14):
+    """One domino hitting another: a burst of noise ringing briefly in a small hard block.
+
+    The first version was all over in a hundredth of a second and was hard to hear. This one
+    rings a little longer and has more of the middle pitches the ear is most sensitive to.
+    """
     noise = random.Random(seed)
-    rings = [(2300 * pitch, 1.0, 0.010), (3700 * pitch, 0.7, 0.007), (5600 * pitch, 0.4, 0.005), (420 * pitch, 0.5, 0.016)]
+    rings = [  # (pitch, loudness, seconds to fade to about a third)
+        (1250 * pitch, 0.9, 0.028),
+        (2300 * pitch, 1.0, 0.020),
+        (3700 * pitch, 0.7, 0.013),
+        (5600 * pitch, 0.35, 0.008),
+        (430 * pitch, 0.6, 0.032),
+    ]
     samples = []
     for i in range(int(seconds * RATE)):
         t = i / RATE
         value = sum(a * math.exp(-t / fade) * math.sin(2 * math.pi * f * t) for f, a, fade in rings)
-        value += 0.9 * noise.uniform(-1, 1) * math.exp(-t / 0.0025)
+        value += 1.0 * noise.uniform(-1, 1) * math.exp(-t / 0.004)
         value *= min(1.0, t / 0.0005)
         samples.append(value)
     return samples
@@ -61,6 +79,6 @@ def clack(seed, pitch=1.0, seconds=0.07):
 
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
-    write("bell.wav", bell())
+    write("bell.wav", bell(), push=1.6)
     for n, pitch in enumerate((0.92, 1.0, 1.09), start=1):
-        write(f"clack{n}.wav", clack(seed=n, pitch=pitch))
+        write(f"clack{n}.wav", clack(seed=n, pitch=pitch), push=2.5)

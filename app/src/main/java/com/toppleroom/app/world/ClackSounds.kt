@@ -35,7 +35,7 @@ internal class ClackSounds(private val parent: Entity) {
         sinceLast += deltaSeconds
     }
 
-    /** How many clacks have been played, for scripted tests. */
+    /** How many clacks the sound system has accepted, for scripted tests. */
     var played = 0
         private set
 
@@ -43,7 +43,6 @@ internal class ClackSounds(private val parent: Entity) {
     fun clack(at: Vec3, strength: Float) {
         if (sinceLast < SHORTEST_GAP || !ready()) return
         sinceLast = 0f
-        played++
         val voice = voices[next]
         next = (next + 1) % voices.size
         runCatching {
@@ -51,7 +50,7 @@ internal class ClackSounds(private val parent: Entity) {
                 voice.player.stop()
                 voice.player.setVolume((QUIETEST + (1f - QUIETEST) * strength.coerceIn(0f, 1f)))
                 voice.player.setPlaybackSpeed(1f + (Random.nextFloat() - 0.5f) * SPEED_SPREAD)
-                voice.player.play()
+                if (voice.player.play()) played++
             }
             .onFailure { Log.w(TAG, "a clack did not play", it) }
     }
@@ -72,7 +71,10 @@ internal class ClackSounds(private val parent: Entity) {
         if (failed) return false
         runCatching {
                 for (n in 1..RECORDINGS) {
-                    recordings.add(AudioResource.load("clack$n", "asset://audio/clack$n.wav", LoadType.FROM_ASSETS))
+                    // toGlobal: a recording nobody is playing would otherwise be released.
+                    recordings.add(
+                        AudioResource.load("clack$n", "asset://audio/clack$n.wav", LoadType.FROM_ASSETS).apply { toGlobal() }
+                    )
                 }
                 for (i in 0 until VOICES) {
                     val entity = Entity()
@@ -102,7 +104,7 @@ internal class ClackSounds(private val parent: Entity) {
         const val SHORTEST_GAP = 0.02f
 
         /** How loud the softest clack is, against 1 for the hardest. */
-        const val QUIETEST = 0.45f
+        const val QUIETEST = 0.7f
 
         /** How far the playing speed strays from normal, as a fraction of it. */
         const val SPEED_SPREAD = 0.16f

@@ -43,10 +43,13 @@ curve()   {
   run curve
 }
 
-# a line that ends at the bell: the last domino must ring it
+# a line that ends at the bell: the last domino must ring it, and the ring must be heard.
+# run twice: the second ring used to be silent
 bell()    {
-  fresh; spots "$(pt -0.6 0.0)" "$(pt 0.4 0.0)"; "$D" dbg bell "$(pt 0.48 0.0)"; run bell
-  echo "  bell: $(adb logcat -d -s Topple.World:I | grep -E "bell (at|rang)" | sed -E 's/.*Topple.World: //' | tr '\n' ' ' | cut -c1-170)"
+  for round in first second; do
+    fresh; spots "$(pt -0.6 0.0)" "$(pt 0.4 0.0)"; "$D" dbg bell "$(pt 0.48 0.0)"; run "bell ($round)"
+    echo "  bell ($round): $(adb logcat -d -s Topple.World:I | grep -E "bell rang" | sed -E 's/.*Topple.World: //' | tr '\n' ' ' | cut -c1-170)"
+  done
 }
 
 # a bell away from the line: everything falls and the bell must stay silent
