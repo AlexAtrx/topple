@@ -11,8 +11,12 @@ import com.pico.spatial.core.ecs.simulation.CollisionGroup
 internal object Layers {
     val ROOM = CollisionGroup(1u shl 1)
     val PIECE = CollisionGroup(1u shl 2)
+
+    /** Invisible level pads that dominoes stand on where the real surface is slightly uneven. */
+    val PAD = CollisionGroup(1u shl 3)
     private val EVERYTHING = CollisionGroup(CollisionGroup.COLLISION_GROUP_ALL)
 
     val ROOM_FILTER = CollisionFilter(ROOM, EVERYTHING)
     val PIECE_FILTER = CollisionFilter(PIECE, EVERYTHING)
+    val PAD_FILTER = CollisionFilter(PAD, EVERYTHING)
 }

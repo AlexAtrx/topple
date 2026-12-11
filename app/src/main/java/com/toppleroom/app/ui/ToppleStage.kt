@@ -30,13 +30,17 @@ import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.ecs.ViewCoordinateSpace
 import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Vector3
+import com.pico.spatial.tracking.hmd.HMDTrackingProvider
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.content.SpatialView
+import com.pico.spatial.ui.foundation.gesture.SpatialPointerInfo
 import com.pico.spatial.ui.foundation.gesture.TargetEntity
-import com.pico.spatial.ui.foundation.gesture.detectSpatialTapGesture
+import com.pico.spatial.ui.foundation.gesture.detectSpatialPointerEvent
+import com.toppleroom.app.core.RunPlan
 import com.toppleroom.app.core.Vec3
 import com.toppleroom.app.debug.DebugCommands
+import com.toppleroom.app.debug.FlatAreaFinder
 import com.toppleroom.app.world.RoomColliders
 import com.toppleroom.app.world.RunPhase
 import com.toppleroom.app.world.ToppleWorld
@@ -57,6 +61,8 @@ fun ToppleStage() {
     val world = remember { ToppleWorld() }
     // The stage's content object, kept so pinch positions can be converted into room coordinates.
     val contentHolder = remember { arrayOfNulls<SpatialViewContent>(1) }
+    val headTracker = remember { HMDTrackingProvider() }
+    val drawing = remember { DrawingGesture() }
     var phase by remember { mutableStateOf(RunPhase.EMPTY) }
     var canUndo by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Looking at your room") }
@@ -72,6 +78,7 @@ fun ToppleStage() {
         }
 
     DisposableEffect(Unit) {
+        runCatching { headTracker.start() }.onFailure { Log.w(TAG, "head tracking unavailable", it) }
         val unregister =
             DebugCommands.register(context) { command, argument ->
                 when (command) {
@@ -81,15 +88,26 @@ fun ToppleStage() {
                     "clear" -> world.clear()
                     "demo" -> buildDemoLine(world)
                     "spot" -> parsePoint(argument)?.let { world.addWaypoint(it) }
+                    "curve" -> parsePoints(argument)?.let { world.addStroke(it) }
                     "probe" ->
                         parsePoint(argument)?.let {
                             Log.i(TAG, "probe from $it: ${world.surfaceBelow(it.x, it.z, it.y)}")
+                        }
+                    "head" -> Log.i(TAG, "head at ${headPosition(headTracker, world)}")
+                    "state" -> Log.i(TAG, "state ${world.phase}: ${world.describeDisturbed()}")
+                    "flat" -> Log.i(TAG, "flat ${FlatAreaFinder.largestSquare(world)}")
+                    "fit" ->
+                        // "x,yaw,z": how a domino facing `yaw` would sit at (x, z)
+                        parsePoint(argument)?.let {
+                            Log.i(TAG, "fit at (${it.x}, ${it.z}) yaw ${it.y}: " +
+                                world.describeFit(it.x, it.z, it.y, 0.6f))
                         }
                     else -> Log.w(TAG, "unknown debug command $command")
                 }
             }
         onDispose {
             unregister()
+            runCatching { headTracker.stop() }
             world.dispose()
         }
     }
@@ -98,10 +116,21 @@ fun ToppleStage() {
 
     // Keeps the panel in step with the world.
     LaunchedEffect(roomAllowed) {
+        var seenRevision = -1
+        var quietTicks = 0
+        var announced = false
         while (true) {
             delay(150)
+            // Say once when the room scan has stopped changing; scripted tests wait for this line.
+            val revision = world.room.revision
+            quietTicks = if (revision == seenRevision) quietTicks + 1 else 0
+            seenRevision = revision
+            if (!announced && world.room.chunkCount > 0 && quietTicks >= 8) {
+                announced = true
+                Log.i(TAG, "room ready: ${world.room.chunkCount} chunks")
+            }
             phase = world.phase
-            canUndo = world.isBuilding && world.waypointCount > 0
+            canUndo = world.isBuilding && world.undoCount > 0
             status = statusLine(world, roomAllowed)
         }
     }
@@ -109,20 +138,13 @@ fun ToppleStage() {
     SpatialView(
         modifier =
             Modifier.pointerInput(Unit) {
-                detectSpatialTapGesture(context, TargetEntity.any()) { tap ->
-                    val content = contentHolder[0] ?: return@detectSpatialTapGesture
-                    val target = tap.targetEntity?.getName().orEmpty()
-                    if (!target.startsWith(RoomColliders.NAME_PREFIX)) return@detectSpatialTapGesture
-                    // The pinch position arrives in view pixels; pieces live in metres in the
-                    // stage's own space.
-                    val point =
-                        content.convertPosition(
-                            Vector3(tap.position.x, tap.position.y, tap.position.z),
-                            ViewCoordinateSpace.Local,
-                            content.localSpatialCoordinateSpace,
-                        )
-                    Log.i(TAG, "pinch on room at $point (${tap.interactionKind})")
-                    world.addWaypoint(point.toVec3())
+                detectSpatialPointerEvent(context, TargetEntity.any()) { events ->
+                    val content = contentHolder[0]
+                    val event = events.firstOrNull()
+                    if (content != null && event != null) {
+                        onPointer(event, content, world, drawing) { headPosition(headTracker, world) }
+                    }
+                    false
                 }
             },
         initial = { content, attachments ->
@@ -161,6 +183,121 @@ fun ToppleStage() {
     )
 }
 
+/**
+ * One pinch, from press to release. A pinch that stays put picks a spot; a pinch that is dragged
+ * draws a curve.
+ */
+private class DrawingGesture {
+    var start: Vec3? = null
+        private set
+
+    val points = ArrayList<Vec3>()
+    private var length = 0f
+
+    val isActive: Boolean
+        get() = start != null
+
+    /** True once the hand has travelled far enough that this is clearly a drawn curve, not a spot. */
+    val isCurve: Boolean
+        get() = points.size >= 3 && length >= CURVE_THRESHOLD
+
+    fun begin(at: Vec3) {
+        start = at
+        points.clear()
+        points.add(at)
+        length = 0f
+    }
+
+    /** Adds [point] when it is far enough from the last one. @return true when it was added. */
+    fun extend(point: Vec3): Boolean {
+        val step = points.last().horizontalDistanceTo(point)
+        // A jump this large in one frame is the line of sight slipping off an edge onto
+        // something far behind it, not the hand moving.
+        if (step < POINT_SPACING || step > MAX_JUMP) return false
+        points.add(point)
+        length += step
+        return true
+    }
+
+    fun end() {
+        start = null
+        points.clear()
+        length = 0f
+    }
+
+    private companion object {
+        const val POINT_SPACING = 0.025f
+        const val CURVE_THRESHOLD = 0.08f
+        const val MAX_JUMP = 0.6f
+    }
+}
+
+private fun onPointer(
+    event: SpatialPointerInfo,
+    content: SpatialViewContent,
+    world: ToppleWorld,
+    drawing: DrawingGesture,
+    head: () -> Vec3?,
+) {
+    // The position arrives in view pixels; the room and the pieces live in metres in the stage's space.
+    val raw = event.position3D
+    val position =
+        content
+            .convertPosition(
+                Vector3(raw.x, raw.y, raw.z),
+                ViewCoordinateSpace.Local,
+                content.localSpatialCoordinateSpace,
+            )
+            .toVec3()
+    when {
+        event.isDownEvent() -> {
+            drawing.end()
+            world.clearPreview()
+            val onRoom = event.targetedEntity?.getName().orEmpty().startsWith(RoomColliders.NAME_PREFIX)
+            if (onRoom && world.isBuilding) {
+                // At the moment of the pinch the position is the point on the surface being looked at.
+                val surface = world.surfaceBelow(position.x, position.z, position.y + RunPlan.DROP_CLEARANCE)
+                if (surface != null) drawing.begin(surface.point)
+            }
+        }
+        event.isUpEvent() -> {
+            val start = drawing.start
+            if (start != null) {
+                if (drawing.isCurve) {
+                    val pts = drawing.points
+                    Log.i(
+                        TAG,
+                        "drew a curve of ${pts.size} points (${event.kind}) from ${pts.first()} " +
+                            "via ${pts[pts.size / 2]} to ${pts.last()}; eye ${head()}",
+                    )
+                    world.addStroke(drawing.points.toList())
+                } else {
+                    Log.i(TAG, "pinch on room at $start (${event.kind})")
+                    world.addWaypoint(start)
+                }
+            }
+            world.clearPreview()
+            drawing.end()
+        }
+        event.pressed && drawing.isActive -> {
+            // While the pinch is held, the position is a point carried through the air by the
+            // hand. The line follows the spot on the furniture that this point covers from where
+            // the player is looking. Without a head position, fall back to the spot straight below.
+            val eye = head()
+            val surface =
+                if (eye != null) world.surfaceSeenThrough(eye, position)
+                else world.surfaceBelow(position.x, position.z, position.y + RunPlan.DROP_CLEARANCE)
+            if (surface != null && drawing.extend(surface.point)) world.previewPoint(surface.point)
+        }
+    }
+}
+
+/** Where the player's head is, in the stage's space, or null when head tracking has no data. */
+private fun headPosition(tracker: HMDTrackingProvider, world: ToppleWorld): Vec3? =
+    runCatching { tracker.latestData?.hmdPose?.position }
+        .getOrNull()
+        ?.let { world.root.convertPositionFrom(it, null).toVec3() }
+
 private fun statusLine(world: ToppleWorld, roomAllowed: Boolean): String =
     when {
         !roomAllowed -> "Topple needs permission to see your room's surfaces."
@@ -168,10 +305,13 @@ private fun statusLine(world: ToppleWorld, roomAllowed: Boolean): String =
         else ->
             when (world.phase) {
                 RunPhase.EMPTY ->
-                    if (world.waypointCount == 0) "Look at a table or the floor and pinch to start a line."
-                    else "Now pinch another spot. Dominoes will run up to it."
+                    if (world.waypointCount == 0) {
+                        "Look at a table or the floor. Pinch to pick a spot, or pinch and drag to draw a line."
+                    } else {
+                        "Now pinch another spot, or pinch and drag to draw from here."
+                    }
                 RunPhase.READY ->
-                    "${world.pieceCount} dominoes. Pinch to extend the line, or press Go."
+                    "${world.pieceCount} dominoes. Keep drawing to extend the line, or press Go."
                 RunPhase.RUNNING -> "${world.fallenCount()} of ${world.pieceCount} down"
                 RunPhase.SETTLED -> {
                     val fallen = world.fallenCount()
@@ -214,6 +354,12 @@ private fun ControlPanel(
 private fun parsePoint(text: String?): Vec3? {
     val parts = text?.split(',')?.mapNotNull { it.trim().toFloatOrNull() } ?: return null
     return if (parts.size == 3) Vec3(parts[0], parts[1], parts[2]) else null
+}
+
+/** Parses "x,y,z;x,y,z;..." as sent by the debug `curve` command. */
+private fun parsePoints(text: String?): List<Vec3>? {
+    val points = text?.split(';')?.mapNotNull { parsePoint(it) } ?: return null
+    return points.takeIf { it.size >= 2 }
 }
 
 /** Debug helper: a gently curving line on the widest flat stretch in front of the user. */

@@ -51,6 +51,14 @@ enum class RunPhase {
 data class SurfaceHit(val point: Vec3, val normal: Vec3)
 
 /**
+ * Where one domino stands.
+ *
+ * @property padded true when the surface under the footprint is slightly uneven, so the domino
+ *   gets an invisible level pad to stand on.
+ */
+internal data class Footing(val pose: DominoPose, val padded: Boolean)
+
+/**
  * Owns everything physical: the scanned room, the pieces and the simulation settings.
  *
  * The room colliders and the pieces sit under one [root] that carries the physics world, because
@@ -67,17 +75,22 @@ class ToppleWorld {
     private val plan = RunPlan()
 
     /** Where dominoes should stand for the current plan. */
-    private var layout: List<DominoPose> = emptyList()
+    private var layout: List<Footing> = emptyList()
 
-    /** The domino entities, and the pose each was stood up at, in line order. */
+    /** The domino entities, the footing each was stood up on, and its pad if it needed one. */
     private val dominoes = ArrayList<Entity>()
-    private val standing = ArrayList<DominoPose>()
+    private val standing = ArrayList<Footing>()
+    private val pads = ArrayList<Entity?>()
 
     // Shared by every domino; creating these per piece made each pinch stall for most of a second.
     private var dominoMesh: MeshResource? = null
     private val dominoMaterials = HashMap<Int, PhysicallyBasedMaterial>()
     private var dominoMass: MassProperties? = null
+
+    /** A domino-sized shape used to test-fit a place before standing a domino there. */
+    private var fitProbe: ShapeResource? = null
     private val markers = ArrayList<Entity>()
+    private val preview = ArrayList<Entity>()
     private var updates: Cancellable? = null
 
     var phase: RunPhase = RunPhase.EMPTY
@@ -94,9 +107,13 @@ class ToppleWorld {
     val pieceCount: Int
         get() = dominoes.size
 
-    /** How many spots the player has picked so far. */
+    /** How many spots the player has picked so far (a drawn curve counts every point on it). */
     val waypointCount: Int
         get() = plan.waypoints.size
+
+    /** How many steps Undo can take back. */
+    val undoCount: Int
+        get() = plan.strokeCount
 
     /** True while the player may add or remove spots. */
     val isBuilding: Boolean
@@ -129,8 +146,11 @@ class ToppleWorld {
         room.stop()
         clearPieces()
         clearMarkers()
+        clearPreview()
         dominoMesh?.close()
         dominoMesh = null
+        fitProbe?.close()
+        fitProbe = null
         dominoMaterials.values.forEach { it.close() }
         dominoMaterials.clear()
     }
@@ -179,6 +199,67 @@ class ToppleWorld {
     }
 
     /**
+     * The player drew [points] across real surfaces in one pinch-and-drag. Dominoes follow the
+     * curve; it joins on to whatever was built before.
+     *
+     * @return true when the curve was accepted.
+     */
+    fun addStroke(points: List<Vec3>): Boolean {
+        clearPreview()
+        if (!isBuilding) return false
+        if (!plan.addStroke(points)) return false
+        rebuild()
+        Log.i(TAG, "curve of ${points.size} points: ${dominoes.size} dominoes")
+        return true
+    }
+
+    /**
+     * The spot on a real surface that [through] covers when seen from [eye], or null when the
+     * line of sight meets nothing flat. Used while drawing: the hand moves a point through the
+     * air, and the line follows where that point appears to touch the furniture.
+     */
+    fun surfaceSeenThrough(eye: Vec3, through: Vec3): SurfaceHit? {
+        val scene = root.scene ?: return null
+        val direction = (through - eye).normalized()
+        if (direction == Vec3.ZERO) return null
+        val hit =
+            scene
+                .rayCast(
+                    eye.toVector3(),
+                    direction.toVector3(),
+                    SIGHT_RANGE,
+                    CollisionCastHitMode.NEAREST,
+                    Layers.ROOM,
+                    root,
+                )
+                .results
+                .firstOrNull() ?: return null
+        if (hit.normal.y < MIN_FLATNESS) return null
+        return SurfaceHit(hit.position.toVec3(), hit.normal.toVec3())
+    }
+
+    /** Shows a dot where the curve being drawn has reached, so the player sees the line grow. */
+    fun previewPoint(at: Vec3) {
+        val mesh = MeshResource.createCylinder(MARKER_HEIGHT, PREVIEW_RADIUS)
+        val material = UnlitMaterial.create().apply { setBaseColor(Color4(1f, 0.85f, 0.25f, 1f)) }
+        val dot = ModelEntity(mesh, material)
+        dot.setName("preview")
+        dot.components[TransformComponent::class.java]?.setPosition(
+            Vector3(at.x, at.y + MARKER_HEIGHT / 2f + 0.001f, at.z)
+        )
+        markersRoot.addChild(dot)
+        preview.add(dot)
+        mesh.close()
+        material.close()
+    }
+
+    /** Removes the dots left by [previewPoint]. */
+    fun clearPreview() {
+        preview.forEach { it.destroy() }
+        preview.clear()
+    }
+
+    /**
      * Replaces everything built so far with a line through [points], each snapped to the surface
      * below it. Meant for scripted setups; the dominoes are only stood up once at the end.
      *
@@ -219,7 +300,7 @@ class ToppleWorld {
     fun go() {
         if (phase != RunPhase.READY || dominoes.isEmpty()) return
         val first = dominoes.first()
-        val yaw = Math.toRadians(layout.first().yawDegrees.toDouble())
+        val yaw = Math.toRadians(layout.first().pose.yawDegrees.toDouble())
         val forward = Vec3(sin(yaw).toFloat(), 0f, cos(yaw).toFloat())
         val axis = Vec3.UP.cross(forward) // spinning about this axis tips the top toward `forward`
         first.components.set(
@@ -243,6 +324,48 @@ class ToppleWorld {
             val rotation = domino.components[TransformComponent::class.java]?.quaternion
             rotation != null && rotation.rotateVector(Vector3(0f, 1f, 0f)).y < 0.7f
         }
+
+    /** Raw numbers behind the test-fit at ([x], [z]), for debugging. */
+    fun describeFit(x: Float, z: Float, yawDegrees: Float, fromHeight: Float): String {
+        val scene = root.scene ?: return "no scene"
+        val centre = surfaceBelow(x, z, fromHeight)
+        val shape = ShapeResource.createBox(Vector3(DominoSpec.WIDTH, DominoSpec.HEIGHT, DominoSpec.THICKNESS))
+        val startY = fromHeight + DominoSpec.HEIGHT / 2f
+        val results =
+            scene
+                .convexCast(
+                    shape,
+                    Vector3(x, startY, z),
+                    EulerAngles(0f, yawDegrees, 0f).toQuat(),
+                    Vector3(0f, -1f, 0f),
+                    startY + 0.5f,
+                    CollisionCastHitMode.NEAREST,
+                    Layers.ROOM,
+                    root,
+                )
+                .results
+        shape.close()
+        val stop = results.firstOrNull()
+        return "centreY=${centre?.point?.y} startY=$startY hits=${results.size} distance=${stop?.distance} " +
+            "hitPos=${stop?.position} hitNormal=${stop?.normal} footing=${footingAt(x, z, yawDegrees, fromHeight)}"
+    }
+
+    /** One line describing every domino that is not standing where it was put, for debugging. */
+    fun describeDisturbed(): String {
+        val up = Vector3(0f, 1f, 0f)
+        val lines = ArrayList<String>()
+        dominoes.forEachIndexed { i, domino ->
+            val transform = domino.components[TransformComponent::class.java] ?: return@forEachIndexed
+            val tilt = transform.quaternion.rotateVector(up).y
+            val p = transform.position
+            val planned = standing[i].pose.base
+            val moved = Vec3(p.x, 0f, p.z).horizontalDistanceTo(planned)
+            if (tilt < 0.98f || moved > 0.01f) {
+                lines.add("#$i upY=${"%.2f".format(tilt)} moved=${"%.3f".format(moved)} at (${"%.2f".format(p.x)}, ${"%.2f".format(p.y)}, ${"%.2f".format(p.z)})")
+            }
+        }
+        return if (lines.isEmpty()) "all ${dominoes.size} standing as placed" else lines.joinToString("; ")
+    }
 
     private fun tick(deltaSeconds: Float) {
         if (phase != RunPhase.RUNNING) return
@@ -277,48 +400,93 @@ class ToppleWorld {
     /**
      * Where the domino for [drop] can actually stand, or null when there is no good place.
      *
-     * A domino that straddles a step (the edge of a rug, a book on a table) starts tilted and
-     * knocks the whole line over before the player presses Go. So the whole footprint has to rest
-     * at one height; if it does not, the domino is nudged a little along the line to find a spot
-     * where it does.
+     * A domino that starts on a real step or touching something beside it (the foot of a lamp)
+     * is shoved aside by the physics the moment it appears, and can take the whole line down
+     * before the player presses Go. So each place is test-fitted first; if the domino does not
+     * fit where planned, it is nudged a little along the line to a spot where it does.
      */
-    private fun standingPlace(drop: DominoDrop): DominoPose? {
+    private fun standingPlace(drop: DominoDrop): Footing? {
         val yaw = Math.toRadians(drop.yawDegrees.toDouble())
         val forwardX = sin(yaw).toFloat()
         val forwardZ = cos(yaw).toFloat()
         for (nudge in NUDGES) {
             val x = drop.x + forwardX * nudge
             val z = drop.z + forwardZ * nudge
-            val height = levelHeightUnder(x, z, forwardX, forwardZ, drop.fromHeight) ?: continue
-            return DominoPose(Vec3(x, height, z), drop.yawDegrees)
+            footingAt(x, z, drop.yawDegrees, drop.fromHeight)?.let { return it }
         }
         return null
     }
 
     /**
-     * The height of the surface under a domino footprint centred at ([x], [z]), or null when the
-     * footprint is not flat and level there. Checks the centre and the two ends of the long side,
-     * which is the direction a domino can rock in.
+     * How a domino would stand when lowered straight down at ([x], [z]) facing [yawDegrees], or
+     * null when it cannot stand there.
+     *
+     * Rays under the centre and the four corners of the footprint measure the ground:
+     * - level ground: the domino stands on it directly;
+     * - slightly uneven ground (the lip of a rug, a bumpy scan): the domino stands at the highest
+     *   of those points on an invisible pad, because one resting half on a rug topples sideways;
+     * - a real step, or nothing under a corner: no footing.
+     *
+     * Then the whole domino shape is lowered from above. If it is stopped before reaching that
+     * height, something stands in the space the domino would occupy (the foot of a lamp).
      */
-    private fun levelHeightUnder(
-        x: Float,
-        z: Float,
-        forwardX: Float,
-        forwardZ: Float,
-        fromHeight: Float,
-    ): Float? {
+    internal fun footingAt(x: Float, z: Float, yawDegrees: Float, fromHeight: Float): Footing? {
+        val scene = root.scene ?: return null
         val centre = surfaceBelow(x, z, fromHeight) ?: return null
         if (centre.normal.y < MIN_FLATNESS) return null
-        // The long side of the footprint runs across the line: perpendicular to `forward`.
-        val half = DominoSpec.WIDTH / 2f
-        val sideX = forwardZ * half
-        val sideZ = -forwardX * half
-        for (sign in SIDES) {
-            val edge = surfaceBelow(x + sideX * sign, z + sideZ * sign, fromHeight) ?: return null
-            if (edge.normal.y < MIN_FLATNESS) return null
-            if (kotlin.math.abs(edge.point.y - centre.point.y) > MAX_STEP_UNDER_FOOTPRINT) return null
+        var lowest = centre.point.y
+        var highest = centre.point.y
+
+        val yaw = Math.toRadians(yawDegrees.toDouble())
+        val forwardX = sin(yaw).toFloat()
+        val forwardZ = cos(yaw).toFloat()
+        val along = DominoSpec.THICKNESS / 2f + FIT_MARGIN // half extent in the direction of the line
+        val across = DominoSpec.WIDTH / 2f + FIT_MARGIN // half extent across the line
+        for (a in SIGNS) {
+            for (b in SIGNS) {
+                val cornerX = x + forwardX * along * a + forwardZ * across * b
+                val cornerZ = z + forwardZ * along * a - forwardX * across * b
+                val corner = surfaceBelow(cornerX, cornerZ, fromHeight) ?: return null
+                lowest = minOf(lowest, corner.point.y)
+                highest = maxOf(highest, corner.point.y)
+            }
         }
-        return centre.point.y
+        if (highest - lowest > MAX_PADDED_STEP) return null
+
+        val shape =
+            fitProbe
+                ?: ShapeResource.createBox(
+                        Vector3(
+                            DominoSpec.WIDTH + 2 * FIT_MARGIN,
+                            DominoSpec.HEIGHT,
+                            DominoSpec.THICKNESS + 2 * FIT_MARGIN,
+                        )
+                    )
+                    .also {
+                        it.toGlobal()
+                        fitProbe = it
+                    }
+        val startY = fromHeight + DominoSpec.HEIGHT / 2f
+        val stop =
+            scene
+                .convexCast(
+                    shape,
+                    Vector3(x, startY, z),
+                    EulerAngles(0f, yawDegrees, 0f).toQuat(),
+                    Vector3(0f, -1f, 0f),
+                    startY + 0.5f,
+                    CollisionCastHitMode.NEAREST,
+                    Layers.ROOM,
+                    root,
+                )
+                .results
+                .firstOrNull() ?: return null
+        val stoppedAt = startY - stop.distance - DominoSpec.HEIGHT / 2f
+        if (stoppedAt - highest > LEVEL_TOLERANCE) return null
+        return Footing(
+            DominoPose(Vec3(x, highest, z), yawDegrees),
+            padded = highest - lowest > LEVEL_TOLERANCE,
+        )
     }
 
     /**
@@ -331,6 +499,7 @@ class ToppleWorld {
         while (keep < standing.size && keep < layout.size && standing[keep] == layout[keep]) keep++
         for (i in dominoes.lastIndex downTo keep) {
             dominoes.removeAt(i).destroy()
+            pads.removeAt(i)?.destroy()
             standing.removeAt(i)
         }
         for (i in keep until layout.size) standUp(i, layout[i])
@@ -339,7 +508,8 @@ class ToppleWorld {
         runSeconds = 0f
     }
 
-    private fun standUp(index: Int, pose: DominoPose) {
+    private fun standUp(index: Int, footing: Footing) {
+        val pose = footing.pose
         val size = Vector3(DominoSpec.WIDTH, DominoSpec.HEIGHT, DominoSpec.THICKNESS)
         // toGlobal() keeps a shared resource alive when a domino that uses it is destroyed;
         // without it the SDK releases the resource with its last user.
@@ -392,14 +562,52 @@ class ToppleWorld {
         domino.components.set(RigidBodyComponent(MassProperties(massTemplate), RigidBodyMode.DYNAMIC))
         piecesRoot.addChild(domino)
         dominoes.add(domino)
-        standing.add(pose)
+        pads.add(if (footing.padded) levelPad(pose) else null)
+        standing.add(footing)
         shape.close()
         surface.close()
+    }
+
+    /** An invisible, static, level slab with its top at the domino's base. */
+    private fun levelPad(pose: DominoPose): Entity {
+        val size =
+            Vector3(
+                DominoSpec.WIDTH + 2 * FIT_MARGIN,
+                PAD_THICKNESS,
+                DominoSpec.THICKNESS + 2 * FIT_MARGIN,
+            )
+        val shape = ShapeResource.createBox(size)
+        val surface = PhysicsMaterialResource(0.8f, 0.7f, 0.05f)
+        val pad = Entity()
+        pad.setName("pad")
+        pad.components.set(
+            TransformComponent(
+                Vector3(pose.base.x, pose.base.y - PAD_THICKNESS / 2f, pose.base.z),
+                EulerAngles(0f, pose.yawDegrees, 0f),
+                Vector3(1f, 1f, 1f),
+            )
+        )
+        // No RigidBodyComponent: a collider without one is static.
+        pad.components.set(
+            CollisionComponent(
+                listOf(shape),
+                surface,
+                CollisionResponseMode.COLLIDER_FULL,
+                Layers.PAD_FILTER,
+                CollisionInfoDetailLevel.BRIEF,
+            )
+        )
+        piecesRoot.addChild(pad)
+        shape.close()
+        surface.close()
+        return pad
     }
 
     private fun clearPieces() {
         dominoes.forEach { it.destroy() }
         dominoes.clear()
+        pads.forEach { it?.destroy() }
+        pads.clear()
         standing.clear()
     }
 
@@ -451,13 +659,29 @@ class ToppleWorld {
         /** Dominoes start a hair above the surface so they settle instead of starting interpenetrated. */
         const val REST_GAP = 0.001f
 
-        /** Largest height difference tolerated under one domino, in metres. */
-        const val MAX_STEP_UNDER_FOOTPRINT = 0.002f
+        val SIGNS = floatArrayOf(-1f, 1f)
+
+        /** Clear, level space required around a domino's footprint, in metres. */
+        const val FIT_MARGIN = 0.006f
+
+        /** Height differences under a footprint smaller than this count as level, in metres. */
+        const val LEVEL_TOLERANCE = 0.001f
+
+        /**
+         * The largest unevenness under a footprint that a level pad may bridge, in metres. A rug
+         * is well under this; anything bigger is a real step and a domino should not span it.
+         */
+        const val MAX_PADDED_STEP = 0.015f
+
+        const val PAD_THICKNESS = 0.01f
 
         /** Offsets along the line, in metres, tried in order when a domino cannot stand where planned. */
         val NUDGES = floatArrayOf(0f, 0.012f, -0.012f, 0.024f, -0.024f)
-        val SIDES = floatArrayOf(-1f, 1f)
 
+        /** How far a line of sight is followed when projecting a drawn point onto the room. */
+        const val SIGHT_RANGE = 8f
+
+        const val PREVIEW_RADIUS = 0.012f
         const val MARKER_RADIUS = 0.022f
         const val MARKER_HEIGHT = 0.004f
 
