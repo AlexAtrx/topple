@@ -101,6 +101,9 @@ class ToppleWorld {
     private val markers = ArrayList<Entity>()
     private val preview = ArrayList<Entity>()
     private var updates: Cancellable? = null
+    private var hits: Cancellable? = null
+    private val clacks = ClackSounds(markersRoot)
+    private var clacksAtGo = 0
 
     /**
      * Where the last run came to a halt before reaching the end of the line: the place of the
@@ -184,11 +187,17 @@ class ToppleWorld {
         if (updates == null) {
             updates = root.scene?.subscribe(SceneEvents.Update::class.java) { tick(it.deltaTime) }
         }
+        if (hits == null) {
+            hits = root.scene?.subscribe(CollisionEvents.Enter::class.java) { onHit(it) }
+        }
     }
 
     fun dispose() {
         updates?.cancel()
         updates = null
+        hits?.cancel()
+        hits = null
+        clacks.dispose()
         room.stop()
         clearPieces()
         removeBell()
@@ -420,6 +429,7 @@ class ToppleWorld {
         setMarkersVisible(false)
         clearStopMarker()
         bellRangAfter = null
+        clacksAtGo = clacks.played
         phase = RunPhase.RUNNING
         runSeconds = 0f
         lastFallen = 0
@@ -478,8 +488,19 @@ class ToppleWorld {
         return if (lines.isEmpty()) "all ${dominoes.size} standing as placed" else lines.joinToString("; ")
     }
 
+    /** Two things touched. During a run, one domino knocking another is heard as a clack. */
+    private fun onHit(hit: CollisionEvents.Enter) {
+        if (phase != RunPhase.RUNNING) return
+        val first = hit.entityA?.getName() ?: return
+        val second = hit.entityB?.getName() ?: return
+        if (!first.startsWith(DOMINO_PREFIX) || !second.startsWith(DOMINO_PREFIX)) return
+        // Each knock is reported twice, once from either domino; the second is dropped as too soon.
+        clacks.clack(hit.position.toVec3(), hit.impulse.toVec3().length / HARD_KNOCK)
+    }
+
     private fun tick(deltaSeconds: Float) {
         onFrame?.invoke(deltaSeconds)
+        clacks.onFrame(deltaSeconds)
         swellBell(deltaSeconds)
         if (phase != RunPhase.RUNNING) return
         runSeconds += deltaSeconds
@@ -497,7 +518,7 @@ class ToppleWorld {
             Log.i(
                 TAG,
                 "settled: $fallen of ${dominoes.size} fell in " +
-                    "${"%.2f".format(runSeconds - secondsSinceProgress)} s",
+                    "${"%.2f".format(runSeconds - secondsSinceProgress)} s, ${clacks.played - clacksAtGo} clacks",
             )
             // A run that rang the bell did what it was built for, wherever it ended.
             if (fallen < dominoes.size && bellRangAfter == null) markWhereItStopped()
@@ -966,6 +987,12 @@ class ToppleWorld {
         const val STOP_BEACON_RADIUS = 0.005f
         const val STOP_BEACON_HEIGHT = 0.16f
         const val STOP_BEACON_LIFT = 0.24f
+
+        /**
+         * The push, in newton seconds, of one domino knocking the next about as hard as they ever
+         * do. Measured along a run: knocks range from about 0.004 to 0.011.
+         */
+        const val HARD_KNOCK = 0.012f
 
         const val BELL_NAME = "bell"
         const val BELL_BASE_RADIUS = 0.045f
