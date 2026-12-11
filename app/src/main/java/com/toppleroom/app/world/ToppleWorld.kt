@@ -27,6 +27,7 @@ import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Vector3
 import com.toppleroom.app.core.DominoDrop
+import com.toppleroom.app.core.DominoPath
 import com.toppleroom.app.core.DominoPose
 import com.toppleroom.app.core.DominoSpec
 import com.toppleroom.app.core.Palette
@@ -93,6 +94,14 @@ class ToppleWorld {
     private val preview = ArrayList<Entity>()
     private var updates: Cancellable? = null
 
+    /**
+     * Where the last run came to a halt before reaching the end of the line: the place of the
+     * first domino left standing. Null when it ran to the end, or has not run yet.
+     */
+    var stoppedAt: Vec3? = null
+        private set
+    private val stopMarker = ArrayList<Entity>()
+
     /** Called every frame with the seconds since the last one, for things that follow the player. */
     var onFrame: ((Float) -> Unit)? = null
 
@@ -152,6 +161,7 @@ class ToppleWorld {
         room.stop()
         clearPieces()
         clearMarkers()
+        clearStopMarker()
         clearPreview()
         dominoMesh?.close()
         dominoMesh = null
@@ -352,6 +362,7 @@ class ToppleWorld {
             }
         )
         setMarkersVisible(false)
+        clearStopMarker()
         phase = RunPhase.RUNNING
         runSeconds = 0f
         lastFallen = 0
@@ -361,11 +372,12 @@ class ToppleWorld {
     }
 
     /** How many dominoes are lying down (tilted more than about 45 degrees). */
-    fun fallenCount(): Int =
-        dominoes.count { domino ->
-            val rotation = domino.components[TransformComponent::class.java]?.quaternion
-            rotation != null && rotation.rotateVector(Vector3(0f, 1f, 0f)).y < 0.7f
-        }
+    fun fallenCount(): Int = dominoes.count { isDown(it) }
+
+    private fun isDown(domino: Entity): Boolean {
+        val rotation = domino.components[TransformComponent::class.java]?.quaternion ?: return false
+        return rotation.rotateVector(Vector3(0f, 1f, 0f)).y < 0.7f
+    }
 
     /** Raw numbers behind the test-fit at ([x], [z]), for debugging. */
     fun describeFit(x: Float, z: Float, yawDegrees: Float, fromHeight: Float): String {
@@ -429,13 +441,54 @@ class ToppleWorld {
                 "settled: $fallen of ${dominoes.size} fell in " +
                     "${"%.2f".format(runSeconds - secondsSinceProgress)} s",
             )
+            if (fallen < dominoes.size) markWhereItStopped()
         }
+    }
+
+    /**
+     * Shows the player where the chain broke: a bright disc under the first domino that was
+     * left standing, with a thin beacon above it that can be seen from across the room.
+     */
+    private fun markWhereItStopped() {
+        val index = dominoes.indices.firstOrNull { !isDown(dominoes[it]) && (it == 0 || isDown(dominoes[it - 1])) }
+        if (index == null) return
+        val at = standing[index].pose.base
+        stoppedAt = at
+        val color = Color4(1f, 0.55f, 0.1f, 1f)
+        stopMarker.add(
+            pillar(STOP_DISC_RADIUS, MARKER_HEIGHT, Vec3(at.x, at.y + MARKER_HEIGHT / 2f + 0.001f, at.z), color)
+        )
+        stopMarker.add(
+            pillar(STOP_BEACON_RADIUS, STOP_BEACON_HEIGHT, Vec3(at.x, at.y + STOP_BEACON_LIFT, at.z), color)
+        )
+        Log.i(TAG, "stopped at domino $index of ${dominoes.size}, at $at")
+    }
+
+    private fun clearStopMarker() {
+        stopMarker.forEach { it.destroy() }
+        stopMarker.clear()
+        stoppedAt = null
+    }
+
+    /** An upright, unlit cylinder centred on [centre], for marks that nothing collides with. */
+    private fun pillar(radius: Float, height: Float, centre: Vec3, color: Color4): Entity {
+        val mesh = MeshResource.createCylinder(height, radius)
+        val material = UnlitMaterial.create().apply { setBaseColor(color) }
+        val entity = ModelEntity(mesh, material)
+        entity.setName("marker")
+        entity.components[TransformComponent::class.java]?.setPosition(centre.toVector3())
+        markersRoot.addChild(entity)
+        mesh.close()
+        material.close()
+        return entity
     }
 
     /** Works out where dominoes stand for the current plan, then stands them up. */
     private fun rebuild() {
         val started = System.nanoTime()
-        layout = plan.dominoDrops().mapNotNull { drop -> standingPlace(drop) }
+        val places = ArrayList<Footing>()
+        for (drop in plan.dominoDrops()) standingPlace(drop, places)?.let { places.add(it) }
+        layout = places
         syncPieces()
         Log.i(TAG, "rebuilt ${dominoes.size} dominoes in ${(System.nanoTime() - started) / 1_000_000} ms")
     }
@@ -443,19 +496,22 @@ class ToppleWorld {
     /**
      * Where the domino for [drop] can actually stand, or null when there is no good place.
      *
-     * A domino that starts on a real step or touching something beside it (the foot of a lamp)
-     * is shoved aside by the physics the moment it appears, and can take the whole line down
-     * before the player presses Go. So each place is test-fitted first; if the domino does not
-     * fit where planned, it is nudged a little along the line to a spot where it does.
+     * A domino that starts on a real step, touching something beside it (the foot of a lamp) or
+     * inside one of the dominoes in [taken] is shoved aside by the physics the moment it appears,
+     * and can take the whole line down before the player presses Go. So each place is
+     * test-fitted first; if the domino does not fit where planned, it is nudged a little along
+     * the line to a spot where it does.
      */
-    private fun standingPlace(drop: DominoDrop): Footing? {
+    private fun standingPlace(drop: DominoDrop, taken: List<Footing>): Footing? {
         val yaw = Math.toRadians(drop.yawDegrees.toDouble())
         val forwardX = sin(yaw).toFloat()
         val forwardZ = cos(yaw).toFloat()
         for (nudge in NUDGES) {
             val x = drop.x + forwardX * nudge
             val z = drop.z + forwardZ * nudge
-            footingAt(x, z, drop.yawDegrees, drop.fromHeight)?.let { return it }
+            val footing = footingAt(x, z, drop.yawDegrees, drop.fromHeight) ?: continue
+            // Where the line crosses itself, a place may already hold a domino of the earlier pass.
+            if (taken.none { DominoPath.footprintsOverlap(it.pose, footing.pose) }) return footing
         }
         return null
     }
@@ -546,6 +602,7 @@ class ToppleWorld {
             standing.removeAt(i)
         }
         for (i in keep until layout.size) standUp(i, layout[i])
+        clearStopMarker()
         refreshMarkers()
         phase = if (dominoes.isEmpty()) RunPhase.EMPTY else RunPhase.READY
         runSeconds = 0f
@@ -667,17 +724,7 @@ class ToppleWorld {
     }
 
     private fun addMarker(at: Vec3, color: Color4) {
-        val mesh = MeshResource.createCylinder(MARKER_HEIGHT, MARKER_RADIUS)
-        val material = UnlitMaterial.create().apply { setBaseColor(color) }
-        val marker = ModelEntity(mesh, material)
-        marker.setName("marker")
-        marker.components[TransformComponent::class.java]?.setPosition(
-            Vector3(at.x, at.y + MARKER_HEIGHT / 2f + 0.001f, at.z)
-        )
-        markersRoot.addChild(marker)
-        markers.add(marker)
-        mesh.close()
-        material.close()
+        markers.add(pillar(MARKER_RADIUS, MARKER_HEIGHT, Vec3(at.x, at.y + MARKER_HEIGHT / 2f + 0.001f, at.z), color))
     }
 
     private fun setMarkersVisible(visible: Boolean) {
@@ -727,6 +774,12 @@ class ToppleWorld {
         const val PREVIEW_RADIUS = 0.012f
         const val MARKER_RADIUS = 0.022f
         const val MARKER_HEIGHT = 0.004f
+
+        /** The mark where a run stopped: a disc wider than a domino, and a beacon floating above it. */
+        const val STOP_DISC_RADIUS = 0.055f
+        const val STOP_BEACON_RADIUS = 0.005f
+        const val STOP_BEACON_HEIGHT = 0.16f
+        const val STOP_BEACON_LIFT = 0.24f
 
         const val PUSH_SPEED = 0.25f // m/s
         const val PUSH_SPIN = 6f // rad/s

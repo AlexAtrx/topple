@@ -1,6 +1,9 @@
 package com.toppleroom.app.core
 
+import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
 
 /** Physical size of one domino, in metres. Larger than a real one so it reads well in a headset. */
 object DominoSpec {
@@ -81,6 +84,45 @@ object DominoPath {
         }
         return out
     }
+
+    /**
+     * True when two dominoes standing at [a] and [b] would touch or overlap, leaving less than
+     * [margin] metres between their footprints. Where a line crosses itself this is what keeps
+     * a domino from being stood inside another, which would shove both over before the run.
+     * Dominoes on different levels (a table and the floor under it) never overlap.
+     */
+    fun footprintsOverlap(a: DominoPose, b: DominoPose, margin: Float = FOOTPRINT_MARGIN): Boolean {
+        if (abs(a.base.y - b.base.y) > DominoSpec.HEIGHT) return false
+        val dx = b.base.x - a.base.x
+        val dz = b.base.z - a.base.z
+        if (dx * dx + dz * dz > FAR_APART * FAR_APART) return false
+        // Two rectangles are apart exactly when, seen along one of their edges, there is a gap.
+        val along = DominoSpec.THICKNESS / 2f + margin / 2f
+        val across = DominoSpec.WIDTH / 2f + margin / 2f
+        val axes = floatArrayOf(a.yawDegrees, a.yawDegrees + 90f, b.yawDegrees, b.yawDegrees + 90f)
+        for (degrees in axes) {
+            val angle = Math.toRadians(degrees.toDouble())
+            val ax = sin(angle).toFloat()
+            val az = cos(angle).toFloat()
+            val reach = reachAlong(a.yawDegrees, ax, az, along, across) + reachAlong(b.yawDegrees, ax, az, along, across)
+            if (abs(dx * ax + dz * az) > reach) return false
+        }
+        return true
+    }
+
+    /** How far a footprint facing [yawDegrees] extends from its centre in the direction ([ax], [az]). */
+    private fun reachAlong(yawDegrees: Float, ax: Float, az: Float, along: Float, across: Float): Float {
+        val yaw = Math.toRadians(yawDegrees.toDouble())
+        val forwardX = sin(yaw).toFloat()
+        val forwardZ = cos(yaw).toFloat()
+        return along * abs(forwardX * ax + forwardZ * az) + across * abs(forwardZ * ax - forwardX * az)
+    }
+
+    /** Free space wanted between two footprints, in metres. */
+    const val FOOTPRINT_MARGIN = 0.004f
+
+    /** Dominoes whose centres are farther apart than this, in metres, cannot touch. */
+    private const val FAR_APART = 0.07f
 
     /**
      * Heading about +Y for a piece whose local +Z should point from [from] toward [to].

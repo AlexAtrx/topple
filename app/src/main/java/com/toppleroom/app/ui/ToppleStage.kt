@@ -370,8 +370,13 @@ private fun statusLine(world: ToppleWorld, roomAllowed: Boolean): String =
                 RunPhase.RUNNING -> "${world.fallenCount()} of ${world.pieceCount} down"
                 RunPhase.SETTLED -> {
                     val fallen = world.fallenCount()
-                    if (fallen == world.pieceCount) "All $fallen fell. Reset to run it again."
-                    else "$fallen of ${world.pieceCount} fell. Reset and close the gap."
+                    when {
+                        fallen == world.pieceCount -> "All $fallen fell. Reset to run it again."
+                        world.stoppedAt != null ->
+                            "$fallen of ${world.pieceCount} fell. It stopped at the orange marker. " +
+                                "Undo and draw a way around that spot."
+                        else -> "$fallen of ${world.pieceCount} fell. Reset to try again."
+                    }
                 }
             }
     }

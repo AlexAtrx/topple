@@ -1,6 +1,7 @@
 package com.toppleroom.app.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -83,5 +84,65 @@ class DominoPathTest {
         val ratio = DominoSpec.SPACING / DominoSpec.HEIGHT
 
         assertTrue("spacing/height was $ratio", ratio > 0.3f && ratio < 0.8f)
+    }
+
+    @Test
+    fun neighboursAlongALineDoNotOverlap() {
+        val poses = DominoPath.layOut(listOf(Vec3(0f, 0f, 0f), Vec3(1f, 0f, 0f)))
+
+        for (i in 1 until poses.size) {
+            assertFalse("dominoes ${i - 1} and $i overlap", DominoPath.footprintsOverlap(poses[i - 1], poses[i]))
+        }
+    }
+
+    @Test
+    fun neighboursOnARoundedCornerDoNotOverlap() {
+        val corner = PathShaper.roundCorners(listOf(Vec3(0f, 0f, 0f), Vec3(1f, 0f, 0f), Vec3(1f, 0f, 1f)))
+        val poses = DominoPath.layOut(corner)
+
+        for (i in 1 until poses.size) {
+            assertFalse("dominoes ${i - 1} and $i overlap", DominoPath.footprintsOverlap(poses[i - 1], poses[i]))
+        }
+    }
+
+    @Test
+    fun dominoesOfTwoCrossingLinesOverlapWhereTheyCross() {
+        val eastward = DominoPose(Vec3(0f, 0f, 0f), yawDegrees = 90f)
+        val northward = DominoPose(Vec3(0.01f, 0f, 0.01f), yawDegrees = 0f)
+
+        assertTrue(DominoPath.footprintsOverlap(eastward, northward))
+        assertTrue(DominoPath.footprintsOverlap(northward, eastward))
+    }
+
+    @Test
+    fun aDominoBesideTheWideSideOfAnotherIsClearOnceItIsPastItsEdge() {
+        // The first faces +Z: it is thin along Z and wide along X.
+        val first = DominoPose(Vec3(0f, 0f, 0f), yawDegrees = 0f)
+        // The second faces +X: thin along X, wide along Z.
+        val touching = DominoPose(Vec3(0.028f, 0f, 0f), yawDegrees = 90f)
+        val clear = DominoPose(Vec3(0.036f, 0f, 0f), yawDegrees = 90f)
+
+        // Half the first's width (0.0225) plus half the second's thickness (0.007) is 0.0295.
+        assertTrue(DominoPath.footprintsOverlap(first, touching))
+        assertFalse(DominoPath.footprintsOverlap(first, clear))
+    }
+
+    @Test
+    fun aDominoOnTheTableDoesNotOverlapOneOnTheFloorBelow() {
+        val onTheTable = DominoPose(Vec3(0f, 0.75f, 0f), yawDegrees = 0f)
+        val onTheFloor = DominoPose(Vec3(0f, 0f, 0f), yawDegrees = 0f)
+
+        assertFalse(DominoPath.footprintsOverlap(onTheTable, onTheFloor))
+    }
+
+    @Test
+    fun aDominoCloseAheadIsClearFacingTheSameWayButNotTurnedSideways() {
+        val first = DominoPose(Vec3(0f, 0f, 0f), yawDegrees = 0f)
+        // 2 cm ahead: room for another thin domino, but not for one lying across the line.
+        val sameWay = DominoPose(Vec3(0f, 0f, 0.02f), yawDegrees = 0f)
+        val sideways = DominoPose(Vec3(0f, 0f, 0.02f), yawDegrees = 90f)
+
+        assertFalse(DominoPath.footprintsOverlap(first, sameWay))
+        assertTrue(DominoPath.footprintsOverlap(first, sideways))
     }
 }

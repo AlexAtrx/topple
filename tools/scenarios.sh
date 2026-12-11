@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripted runs on a clear patch of floor. each prints the settled line.
-# usage: tools/scenarios.sh [corner|hairpin|zigzag|curve|all]
+# usage: tools/scenarios.sh [corner|hairpin|zigzag|curve|cross|all]
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 D="$HERE/tools/dev.sh"
@@ -43,8 +43,15 @@ curve()   {
   run curve
 }
 
+# a line that crosses itself. nothing may fall before go; the run may stop at the crossing,
+# and then the app must say where
+cross()   {
+  fresh; spots "$(pt -0.6 -0.3)" "$(pt 0.6 -0.3)" "$(pt 0.0 0.6)" "$(pt 0.0 -0.8)"; run cross
+  echo "  cross: $(adb logcat -d -s Topple.World:I | grep "stopped at" | tail -1 | sed -E 's/.*Topple.World: //')"
+}
+
 case "${1:-all}" in
-  corner|hairpin|zigzag|curve) "$1" ;;
-  all) corner; hairpin; zigzag; curve ;;
+  corner|hairpin|zigzag|curve|cross) "$1" ;;
+  all) corner; hairpin; zigzag; curve; cross ;;
   *) sed -n '2,3p' "$0" ;;
 esac
