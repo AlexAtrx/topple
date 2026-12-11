@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # checks with real pinches that the control panel can be pressed wherever the player is.
 # the app must be running (tools/dev.sh run). moves the emulator camera and puts it back.
-# usage: tools/panel-check.sh [here|bell|turned|moved|through|all]
+# usage: tools/panel-check.sh [here|bell|still|turned|moved|steppedback|through|all]
 set -uo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck disable=SC1090
@@ -14,6 +14,8 @@ trap 'pico-cli capture camera reset --format plain >/dev/null 2>&1; $D dbg panel
 sight() { adb logcat -c; $D dbg sight; sleep 0.6; adb logcat -d -s Topple.Stage:I | sed -n -E 's/.*sight: //p' | tail -1; }
 world() { adb logcat -d -s Topple.World:I | tail -1 | sed -E 's/.*Topple.World: //'; }
 panel_log() { adb logcat -d -s Topple.Panel:I | sed -n -E 's/.*Topple.Panel: //p'; }
+
+where() { sed -n -E 's/.* at (Vec3\([^)]*\)).*/\1/p' <<<"$1"; } # the panel's place, out of a sight line
 
 expect() { # what, text, pattern
   if grep -q -E "$3" <<<"$2"; then echo "  ok    $1"; else echo "  FAIL  $1: got '$(tail -1 <<<"$2" | cut -c1-140)'"; failed=1; fi
@@ -29,11 +31,11 @@ line() { # a short line of dominoes on a clear patch of floor
 camera() { # one camera step, as json
   echo "{\"version\":1,\"sourceText\":\"panel check\",\"steps\":[$1]}" > "$PLAN"
   pico-cli capture camera move --intent-json "@$PLAN" --format plain >/dev/null 2>&1
-  sleep 0.6
+  sleep 1 # the panel glides after the player; give it a moment to arrive
 }
 
 buttons() { # presses all four buttons and checks what each one did
-  expect "the panel is in view with nothing real in front of it" "$(sight)" "reachable=true hidden=0.00"
+  expect "the panel is in view with nothing real in front of it" "$(sight)" "reachable=true hidden=0.00 inView=true"
   line
   expect "pinch on Undo takes back a spot" "$($D press Undo; $D state)" "state EMPTY"
   line
@@ -62,17 +64,39 @@ bell() { # the Bell button, then a pinch on a flat spot in view, must stand the 
 here() { echo "from where the camera is now"; buttons; }
 
 turned() {
-  echo "right after turning a quarter turn to the right"
+  echo "a second after turning a quarter turn to the right"
+  before="$(sight)"
   camera '{"kind":"in-place","horizontalDegrees":90,"verticalDegrees":0,"durationMs":400}'
+  after="$(sight)"
+  expect "the panel came along" "$([ "$(where "$before")" != "$(where "$after")" ] && echo moved || echo "stayed: $after")" "moved"
   buttons
-  pico-cli capture camera reset --format plain >/dev/null 2>&1; sleep 1
+  pico-cli capture camera reset --format plain >/dev/null 2>&1; sleep 1.5
 }
 
 moved() {
   echo "after walking 1.2 m to the right and 0.8 m forward"
   camera '{"kind":"move","direction":"right","distanceMeters":1.2},{"kind":"move","direction":"forward","distanceMeters":0.8}'
   buttons
-  pico-cli capture camera reset --format plain >/dev/null 2>&1; sleep 1
+  pico-cli capture camera reset --format plain >/dev/null 2>&1; sleep 1.5
+}
+
+steppedback() {
+  echo "after stepping 2.5 m back (zooming out)"
+  camera '{"kind":"move","direction":"back","distanceMeters":2.5}'
+  now="$(sight)"
+  metres="$(sed -n -E 's/^panel ([0-9.]+) m away.*/\1/p' <<<"$now")"
+  expect "the panel came along and is no farther than 1.15 m" "$(python3 -c "print('near' if float('${metres:-9}') <= 1.16 else 'far: $metres m')")" "near"
+  buttons
+  pico-cli capture camera reset --format plain >/dev/null 2>&1; sleep 1.5
+}
+
+still() {
+  echo "while only glancing around (8 degrees)"
+  before="$(sight)"
+  camera '{"kind":"in-place","horizontalDegrees":8,"verticalDegrees":0,"durationMs":300}'
+  after="$(sight)"
+  expect "the panel stays exactly where it is" "$([ "$(where "$before")" = "$(where "$after")" ] && echo still || echo "moved: $(where "$before") -> $(where "$after")")" "still"
+  pico-cli capture camera reset --format plain >/dev/null 2>&1; sleep 1.5
 }
 
 through() {
@@ -88,8 +112,8 @@ through() {
   out="$($D press Clear; $D state)"
   expect "a pinch aimed at it lands on the wall, and still presses the button" "$out" "pressed Clear .*through something real"
   expect "the line is gone, and no domino was put on the wall" "$out" "state EMPTY"
-  $D dbg panel; sleep 1.2
-  expect "let go, it comes back in front of everything" "$(sight)" "reachable=true hidden=0.00"
+  $D dbg panel; sleep 1.5
+  expect "let go, it comes back in front of everything" "$(sight)" "reachable=true hidden=0.00 inView=true"
 }
 
 case "${1:-all}" in
@@ -98,7 +122,9 @@ case "${1:-all}" in
   moved) moved ;;
   through) through ;;
   bell) bell ;;
-  all) here; bell; turned; moved; through ;;
+  steppedback) steppedback ;;
+  still) still ;;
+  all) here; bell; still; turned; moved; steppedback; through ;;
   *) sed -n '2,4p' "$0"; exit 1 ;;
 esac
 [ "$failed" = 0 ] && echo "panel check passed" || { echo "panel check FAILED"; exit 1; }

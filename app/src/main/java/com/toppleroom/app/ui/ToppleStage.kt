@@ -192,7 +192,10 @@ fun ToppleStage() {
             },
         initial = { content, attachments ->
             contentHolder[0] = content
-            attachments.entity(PANEL_ID)?.let { panel -> content.addEntity(placer.mount(panel)) }
+            attachments.entity(PANEL_ID)?.let { panel ->
+                placer.mount(panel)
+                content.addEntity(panel)
+            }
             content.addEntity(world.root)
             world.attach(roomAllowed)
         },

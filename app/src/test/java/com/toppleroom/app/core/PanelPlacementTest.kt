@@ -10,16 +10,21 @@ import org.junit.Test
 
 class PanelPlacementTest {
     private val tolerance = 1e-3f
-    private val size = PanelSize(0.5f, 0.14f)
-    private val farthest = PanelPlacement.DISTANCES.first()
-    private val nearest = PanelPlacement.DISTANCES.last()
+    private val size = PanelSize(0.512f, 0.12f)
+    private val edgeOfEmulatorView = 0.839f // it shows 40 degrees either side of the centre
+    private val usual = PanelPlacement.HOMES.first()
 
-    /** A player with eyes 1.6 m up, looking along -Z, [pitchDegrees] above the horizon. */
-    private fun player(pitchDegrees: Float = 0f, at: Vec3 = Vec3(0f, 1.6f, 0f)): Viewpoint {
+    /** A player with eyes 1.6 m up, facing [yawDegrees] to the right of -Z and [pitchDegrees] above the horizon. */
+    private fun player(pitchDegrees: Float = 0f, yawDegrees: Float = 0f, at: Vec3 = Vec3(0f, 1.6f, 0f)): Viewpoint {
         val pitch = Math.toRadians(pitchDegrees.toDouble())
-        val c = kotlin.math.cos(pitch).toFloat()
-        val s = kotlin.math.sin(pitch).toFloat()
-        return Viewpoint(at, forward = Vec3(0f, s, -c), right = Vec3(1f, 0f, 0f), up = Vec3(0f, c, s))
+        val yaw = Math.toRadians(yawDegrees.toDouble())
+        val cp = kotlin.math.cos(pitch).toFloat()
+        val sp = kotlin.math.sin(pitch).toFloat()
+        val cy = kotlin.math.cos(yaw).toFloat()
+        val sy = kotlin.math.sin(yaw).toFloat()
+        val level = Vec3(sy, 0f, -cy)
+        val right = Vec3(cy, 0f, sy)
+        return Viewpoint(at, forward = level * cp + Vec3.UP * sp, right = right, up = Vec3.UP * cp - level * sp)
     }
 
     private val emptyRoom = RoomSight { _, _ -> null }
@@ -40,103 +45,206 @@ class PanelPlacementTest {
             .minOrNull()
     }
 
+    /** A wall standing [metres] to the player's left, running front to back. */
+    private fun wallOnTheLeft(metres: Float) = Vec3(-metres, 0f, 0f) to Vec3(1f, 0f, 0f)
+
     /** A wall standing [metres] in front of the player. */
     private fun wallAhead(metres: Float) = Vec3(0f, 0f, -metres) to Vec3(0f, 0f, 1f)
 
+    private fun distanceTo(view: Viewpoint, place: Vec3) = (place - view.position).length
+
+    private fun frame(view: Viewpoint, place: Vec3) = PanelPlacement.frameAt(view, place, size)
+
     @Test
-    fun thePanelSitsAtTheTopOfTheViewInTheMiddle() {
-        for (pitch in listOf(-70f, -30f, 0f, 25f)) {
+    fun itFirstAppearsLowAndToTheLeftWithinReach() {
+        val view = player()
+
+        val place = PanelPlacement.placeOf(view, usual, size)
+
+        assertEquals(PanelPlacement.RESTING_DISTANCE, distanceTo(view, place), tolerance)
+        assertTrue("panel is at x=${place.x}, expected left of the player", place.x < -0.15f)
+        assertTrue("panel is at y=${place.y}, expected below eye level", place.y < view.position.y - 0.15f)
+        assertTrue(PanelPlacement.isInView(view, frame(view, place), edgeOfEmulatorView, edgeOfEmulatorView))
+    }
+
+    @Test
+    fun itFirstAppearsInViewHoweverThePlayerHoldsTheirHead() {
+        for (pitch in listOf(-75f, -45f, -20f, 0f, 20f)) {
             val view = player(pitch)
 
-            val seen = view.sees(PanelPlacement.frameAt(view, farthest, size).centre)
+            val place = PanelPlacement.placeOf(view, usual, size)
 
-            assertNotNull(seen)
-            assertEquals("looking $pitch degrees up", 0f, seen!!.right, tolerance)
-            assertEquals("looking $pitch degrees up", PanelPlacement.ABOVE_CENTRE, seen.up, tolerance)
+            assertTrue("looking $pitch degrees up", PanelPlacement.isInView(view, frame(view, place), edgeOfEmulatorView, edgeOfEmulatorView))
         }
     }
 
     @Test
-    fun thePanelFacesTheEyesSquarely() {
-        val view = player(pitchDegrees = -30f)
+    fun whileThePlayerLooksAroundALittleItStaysExactlyWhereItIs() {
+        val place = PanelPlacement.placeOf(player(), usual, size)
 
-        val frame = PanelPlacement.frameAt(view, farthest, size)
+        for ((pitch, yaw) in listOf(-8f to 0f, 6f to 0f, 0f to 5f, 0f to -5f, -6f to 4f)) {
+            assertEquals("after turning $yaw and nodding $pitch", place, PanelPlacement.follow(player(pitch, yaw), place, size))
+        }
+    }
 
-        val toEyes = (view.position - frame.centre).normalized()
-        assertEquals(1f, frame.facing.dot(toEyes), tolerance)
+    @Test
+    fun aGlanceToEitherSideWhileLookingDownAtTheFloorLeavesItAlone() {
+        // How the game is mostly played: looking down at a table or the floor.
+        val place = PanelPlacement.placeOf(player(pitchDegrees = -33f), usual, size)
+
+        for (yaw in listOf(-8f, 8f)) {
+            assertEquals("after a glance of $yaw degrees", place, PanelPlacement.follow(player(-33f, yaw), place, size))
+        }
+        for (pitch in listOf(-41f, -25f)) {
+            assertEquals("after looking $pitch degrees up", place, PanelPlacement.follow(player(pitch), place, size))
+        }
+    }
+
+    @Test
+    fun whenThePlayerTurnsAwayItIsDrawnAlongByTheEdgeOfTheirView() {
+        val place = PanelPlacement.placeOf(player(), usual, size)
+        val turned = player(yawDegrees = 90f)
+
+        val followed = PanelPlacement.follow(turned, place, size)
+
+        val seen = turned.sees(followed)!!
+        val leash = PanelPlacement.leashAt(distanceTo(turned, followed), size)
+        assertEquals("it trails on the side the player turned away from", -leash.right, seen.right, tolerance)
+        assertEquals(distanceTo(player(), place), distanceTo(turned, followed), tolerance)
+        assertTrue(PanelPlacement.isInView(turned, frame(turned, followed), edgeOfEmulatorView, edgeOfEmulatorView))
+    }
+
+    @Test
+    fun evenFromBehindThePlayerItComesRound() {
+        val view = player()
+        val behind = Vec3(0.4f, 1.3f, 1.2f)
+
+        val followed = PanelPlacement.follow(view, behind, size)
+
+        assertEquals(PanelPlacement.leashAt(distanceTo(view, followed), size).right, view.sees(followed)!!.right, tolerance)
+        assertTrue(PanelPlacement.isInView(view, frame(view, followed), edgeOfEmulatorView, edgeOfEmulatorView))
+    }
+
+    @Test
+    fun whenThePlayerStepsBackItComesAlongSoTheButtonsStayLargeEnough() {
+        val place = PanelPlacement.placeOf(player(), usual, size)
+        val steppedBack = player(at = Vec3(0f, 1.6f, 2.5f))
+
+        val followed = PanelPlacement.follow(steppedBack, place, size)
+
+        assertEquals(PanelPlacement.FARTHEST, distanceTo(steppedBack, followed), tolerance)
+        assertTrue(PanelPlacement.isInView(steppedBack, frame(steppedBack, followed), edgeOfEmulatorView, edgeOfEmulatorView))
+    }
+
+    @Test
+    fun whenThePlayerWalksIntoItItBacksOff() {
+        val place = PanelPlacement.placeOf(player(), usual, size)
+        val closeUp = player(at = Vec3(-0.2f, 1.6f, -0.6f))
+
+        val followed = PanelPlacement.follow(closeUp, place, size)
+
+        assertEquals(PanelPlacement.NEAREST, distanceTo(closeUp, followed), tolerance)
+    }
+
+    @Test
+    fun lookingDownAtTheFloorDrawsItDownIntoView() {
+        val place = PanelPlacement.placeOf(player(), usual, size)
+        val lookingDown = player(pitchDegrees = -65f)
+
+        val followed = PanelPlacement.follow(lookingDown, place, size)
+
+        // As high in the view as the leash lets it be, or a little lower when it is also off to
+        // the side, where a corner would otherwise poke out.
+        val up = lookingDown.sees(followed)!!.up
+        val leash = PanelPlacement.leashAt(distanceTo(lookingDown, followed), size).up
+        assertTrue("it sits $up above the centre of view, the leash is $leash", up > leash * 0.7f && up <= leash + tolerance)
+        assertTrue(PanelPlacement.isInView(lookingDown, frame(lookingDown, followed), edgeOfEmulatorView, edgeOfEmulatorView))
+        assertTrue("panel went down to y=${followed.y}", followed.y < place.y)
+    }
+
+    @Test
+    fun draggedIntoACornerOfTheViewAllOfItStaysInsideAtEveryDistance() {
+        val topOfAWideRecording = 0.716f // a 16:9 recording shows about 35.6 degrees up and down
+        for (pitch in listOf(-60f, -25f, 0f)) {
+            val view = player(pitchDegrees = pitch)
+            for (distance in listOf(0.4f, PanelPlacement.NEAREST, PanelPlacement.RESTING_DISTANCE, PanelPlacement.FARTHEST)) {
+                for ((right, up) in listOf(2f to 2f, -2f to 2f, 2f to -2f, -2f to -2f)) {
+                    val farOut = view.position + (view.forward + view.right * right + view.up * up).normalized() * distance
+
+                    val kept = PanelPlacement.follow(view, farOut, size, reach = distance)
+
+                    assertTrue(
+                        "looking $pitch up, $distance m away, dragged toward ($right, $up)",
+                        PanelPlacement.isInView(view, frame(view, kept), edgeOfEmulatorView - 0.04f, topOfAWideRecording),
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun aNearerPanelIsKeptCloserToTheMiddleBecauseItLooksLarger() {
+        val near = PanelPlacement.leashAt(PanelPlacement.NEAREST, size)
+        val far = PanelPlacement.leashAt(PanelPlacement.FARTHEST, size)
+
+        assertTrue(near.right < far.right)
+        assertTrue(near.up < far.up)
+    }
+
+    @Test
+    fun onceDrawnAlongItStaysPutAgain() {
+        val turned = player(yawDegrees = 70f)
+        val followed = PanelPlacement.follow(turned, PanelPlacement.placeOf(player(), usual, size), size)
+
+        assertEquals(followed, PanelPlacement.follow(turned, followed, size))
+        assertEquals(followed, PanelPlacement.follow(player(yawDegrees = 62f), followed, size))
+    }
+
+    @Test
+    fun thePanelFacesTheEyesSquarelyAndStandsUpright() {
+        val view = player(pitchDegrees = -30f, yawDegrees = 40f)
+        val place = PanelPlacement.placeOf(view, usual, size)
+
+        val frame = frame(view, place)
+
+        assertEquals(1f, frame.facing.dot((view.position - place).normalized()), tolerance)
+        assertEquals("its top edge is level", 0f, frame.across.y, tolerance)
         assertEquals(0f, frame.across.dot(frame.upward), tolerance)
+        assertTrue("it is not upside down", frame.upward.y > 0.5f)
     }
 
     @Test
-    fun thePanelLooksTheSameSizeAtEveryDistance() {
+    fun itsRealSizeIsFixedUntilItHasToComeVeryClose() {
+        assertEquals(PanelPlacement.scaleAt(PanelPlacement.NEAREST), PanelPlacement.scaleAt(PanelPlacement.FARTHEST), tolerance)
+        // Closer than that it shrinks in step, so it looks no larger than at its nearest usual place.
+        val near = 0.4f
+        assertEquals(
+            PanelPlacement.scaleAt(PanelPlacement.NEAREST) / PanelPlacement.NEAREST,
+            PanelPlacement.scaleAt(near) / near,
+            tolerance,
+        )
+    }
+
+    @Test
+    fun aPanelBehindAWallCannotBeReached() {
         val view = player()
+        val place = view.position + Vec3(0f, -0.2f, -1f)
 
-        for (distance in PanelPlacement.DISTANCES) {
-            val frame = PanelPlacement.frameAt(view, distance, size)
-            assertEquals(PanelPlacement.HALF_WIDTH, frame.width / 2f / distance, tolerance)
-            assertEquals(size.height / size.width, frame.height / frame.width, tolerance)
-        }
-    }
-
-    @Test
-    fun allOfThePanelFitsTheEmulatorsWindowAndAWideRecording() {
-        val view = player(pitchDegrees = -20f)
-        val sideOfWindow = 0.839f // the emulator shows 40 degrees either side of the centre
-        val topOfRecording = 0.716f // a 16:9 recording shows about 35.6 degrees above it
-
-        val frame = PanelPlacement.frameAt(view, farthest, size)
-
-        for ((u, v) in listOf(-1f to -1f, 1f to -1f, -1f to 1f, 1f to 1f)) {
-            val seen = view.sees(frame.pointAt(u, v))!!
-            assertTrue("corner ($u, $v) is at $seen", abs(seen.right) < sideOfWindow && seen.up < topOfRecording)
-            assertTrue("corner ($u, $v) is at $seen, not in the upper part of the view", seen.up > 0.3f)
-        }
-    }
-
-    @Test
-    fun whereItHangsFromTheHeadMatchesWhereItIsInTheRoom() {
-        // The entity is placed by an offset from the head; pinches are worked out from the frame
-        // in the room. The two must describe the same place.
-        val view = player(pitchDegrees = -40f, at = Vec3(1f, 1.5f, 2f))
-        val offset = PanelPlacement.offsetAt(farthest)
-
-        val hung = view.position + view.right * offset.x + view.up * offset.y - view.forward * offset.z
-
-        val frame = PanelPlacement.frameAt(view, farthest, size)
-        assertEquals(0f, (hung - frame.centre).length, tolerance)
-    }
-
-    @Test
-    fun inAnOpenRoomThePanelFloatsAsFarOutAsItGoes() {
-        assertEquals(farthest, PanelPlacement.distanceFor(player(), size, emptyRoom), tolerance)
-    }
-
-    @Test
-    fun aWallCloseAheadBringsThePanelNearer() {
-        val view = player()
-        val room = roomWith(wallAhead(0.4f))
-
-        val distance = PanelPlacement.distanceFor(view, size, room)
-
-        assertTrue("panel floats $distance m out with a wall 0.4 m ahead", distance < farthest && distance > nearest)
-        assertTrue(PanelPlacement.isReachable(view, PanelPlacement.frameAt(view, distance, size), 0f, room))
-        assertFalse(PanelPlacement.isReachable(view, PanelPlacement.frameAt(view, farthest, size), 0f, room))
-    }
-
-    @Test
-    fun withTheFaceAgainstAWallThePanelComesAsCloseAsItCan() {
-        assertEquals(nearest, PanelPlacement.distanceFor(player(), size, roomWith(wallAhead(0.1f))), tolerance)
+        assertFalse(PanelPlacement.isReachable(view, frame(view, place), 0f, roomWith(wallAhead(0.5f))))
+        assertTrue(PanelPlacement.isReachable(view, frame(view, place), 0f, roomWith(wallAhead(1.5f))))
+        assertEquals(1f, PanelPlacement.hiddenShare(view, frame(view, place), roomWith(wallAhead(0.5f))), tolerance)
+        assertEquals(0f, PanelPlacement.hiddenShare(view, frame(view, place), emptyRoom), tolerance)
     }
 
     @Test
     fun somethingCoveringOnlyACornerOfThePanelStillBlocksIt() {
         val view = player()
-        val frame = PanelPlacement.frameAt(view, farthest, size)
+        val place = view.position + Vec3(0f, 0f, -1f)
+        val frame = frame(view, place)
         // A shelf whose edge reaches just past the panel's left edge, half way to the panel.
-        val halfWay = frame.centre.z / 2f
         val shelf = RoomSight { from, to ->
             val span = to - from
-            val t = (halfWay - from.z) / span.z
+            val t = (-0.5f - from.z) / span.z
             val crossing = from + span * t
             if (t in 0f..1f && crossing.x < -frame.width / 4f + 0.01f) t * span.length else null
         }
@@ -147,23 +255,205 @@ class PanelPlacementTest {
     }
 
     @Test
-    fun aWallRightBehindThePanelIsTooTightButOneFartherBackIsFine() {
+    fun aWallAheadBringsThePanelCloserOnTheSameLine() {
         val view = player()
-        val frame = PanelPlacement.frameAt(view, farthest, size)
-        // The panel leans to face the eyes, so its bottom edge is the part farthest from the player.
-        val behind = -frame.pointAt(0f, -1.2f).z
+        val place = PanelPlacement.placeOf(view, usual, size)
+        val room = roomWith(wallAhead(0.7f))
+        assertFalse(PanelPlacement.isReachable(view, frame(view, place), 0f, room))
 
-        assertFalse(PanelPlacement.isReachable(view, frame, PanelPlacement.CLEARANCE, roomWith(wallAhead(behind + 0.01f))))
-        assertTrue(PanelPlacement.isReachable(view, frame, PanelPlacement.CLEARANCE, roomWith(wallAhead(behind + 0.1f))))
+        val reach = PanelPlacement.reachToward(view, place, size, room)
+
+        assertTrue("it can float $reach m out", reach < distanceTo(view, place) && reach >= PanelPlacement.COMFORTABLE)
+        val nearer = PanelPlacement.follow(view, place, size, reach)
+        assertEquals(reach, distanceTo(view, nearer), tolerance)
+        assertTrue(PanelPlacement.isReachable(view, frame(view, nearer), 0f, room))
+        // Still on the line from the eyes to where it was.
+        assertEquals(1f, (nearer - view.position).normalized().dot((place - view.position).normalized()), tolerance)
     }
 
     @Test
-    fun howMuchOfThePanelIsHidden() {
+    fun aWallCloseOnTheLeftMakesTheRightHandPlaceTheBest() {
         val view = player()
-        val frame = PanelPlacement.frameAt(view, farthest, size)
+        val room = roomWith(wallOnTheLeft(0.15f))
+        assertFalse(PanelPlacement.isReachable(view, frame(view, PanelPlacement.placeOf(view, usual, size)), 0f, room))
 
-        assertEquals(0f, PanelPlacement.hiddenShare(view, frame, emptyRoom), tolerance)
-        assertEquals(1f, PanelPlacement.hiddenShare(view, frame, roomWith(wallAhead(0.2f))), tolerance)
+        val best = PanelPlacement.bestHome(view, size, room)
+
+        assertNotNull(best)
+        val place = PanelPlacement.placeOf(view, best!!, size)
+        assertTrue("panel is at x=${place.x}, expected right of the player", place.x > 0.1f)
+        assertTrue(PanelPlacement.isReachable(view, frame(view, place), 0f, room))
+        assertTrue(PanelPlacement.isInView(view, frame(view, place), edgeOfEmulatorView, edgeOfEmulatorView))
+    }
+
+    @Test
+    fun inAnOpenRoomTheUsualPlaceIsTheBest() {
+        assertEquals(usual, PanelPlacement.bestHome(player(), size, emptyRoom))
+    }
+
+    @Test
+    fun boxedInOnAllSidesNoPlaceIsClearAndItComesAsCloseAsItCan() {
+        val view = player()
+        val place = PanelPlacement.placeOf(view, usual, size)
+        val closet = RoomSight { from, to -> if ((to - from).length > 0.2f) 0.2f else null }
+
+        assertNull(PanelPlacement.bestHome(view, size, closet))
+        assertEquals(PanelPlacement.CLOSEST, PanelPlacement.reachToward(view, place, size, closet), tolerance)
+    }
+}
+
+class PanelFollowerTest {
+    private val tolerance = 1e-3f
+    private val frame = 1f / 72f
+    private val edgeOfEmulatorView = 0.839f
+    private val usual = PanelPlacement.HOMES.first()
+
+    private fun player(pitchDegrees: Float = 0f, yawDegrees: Float = 0f, at: Vec3 = Vec3(0f, 1.6f, 0f)): Viewpoint {
+        val pitch = Math.toRadians(pitchDegrees.toDouble())
+        val yaw = Math.toRadians(yawDegrees.toDouble())
+        val cp = kotlin.math.cos(pitch).toFloat()
+        val sp = kotlin.math.sin(pitch).toFloat()
+        val cy = kotlin.math.cos(yaw).toFloat()
+        val sy = kotlin.math.sin(yaw).toFloat()
+        val level = Vec3(sy, 0f, -cy)
+        return Viewpoint(at, forward = level * cp + Vec3.UP * sp, right = Vec3(cy, 0f, sy), up = Vec3.UP * cp - level * sp)
+    }
+
+    private val emptyRoom = RoomSight { _, _ -> null }
+
+    /** Everything farther than [metres] from the eyes is behind something. */
+    private fun closet(metres: Float) = RoomSight { from, to -> if ((to - from).length > metres) metres else null }
+
+    /** Lets [seconds] pass with the player holding still at [view]. */
+    private fun PanelFollower.wait(view: Viewpoint, seconds: Float): Vec3 {
+        var place = step(view, frame)
+        repeat((seconds / frame).toInt()) { place = step(view, frame) }
+        return place
+    }
+
+    private fun inView(follower: PanelFollower, view: Viewpoint, place: Vec3) =
+        PanelPlacement.isInView(view, PanelPlacement.frameAt(view, place, follower.size), edgeOfEmulatorView, edgeOfEmulatorView)
+
+    @Test
+    fun itStartsAtItsUsualPlace() {
+        val follower = PanelFollower(emptyRoom)
+        val view = player(pitchDegrees = -30f)
+
+        val place = follower.step(view, frame)
+
+        assertEquals(PanelPlacement.placeOf(view, usual, follower.size), place)
+        assertFalse(follower.isReturning)
+    }
+
+    @Test
+    fun glancesAroundNeverMoveIt() {
+        val follower = PanelFollower(emptyRoom)
+        val start = follower.step(player(-30f), frame)
+
+        for (i in 0 until 600) {
+            val yaw = 8f * kotlin.math.sin(i / 40f)
+            val pitch = -30f + 6f * kotlin.math.sin(i / 25f)
+            assertEquals("frame $i", start, follower.step(player(pitch, yaw), frame))
+        }
+    }
+
+    @Test
+    fun afterATurnItEndsUpInItsUsualPlaceBesideThePlayerAndStopsThere() {
+        val follower = PanelFollower(emptyRoom)
+        follower.step(player(-30f), frame)
+        val turned = player(-30f, yawDegrees = 90f)
+
+        val place = follower.wait(turned, seconds = 2f)
+
+        assertEquals(0f, (place - PanelPlacement.placeOf(turned, usual, follower.size)).length, tolerance)
+        assertFalse("it should have stopped by now", follower.isReturning)
+        assertEquals(place, follower.wait(turned, seconds = 1f))
+    }
+
+    @Test
+    fun itHasMostlyArrivedWithinASecond() {
+        val follower = PanelFollower(emptyRoom)
+        follower.step(player(-30f), frame)
+        val turned = player(-30f, yawDegrees = 120f)
+
+        val place = follower.wait(turned, seconds = 1f)
+
+        val left = (place - PanelPlacement.placeOf(turned, usual, follower.size)).length
+        assertTrue("still $left m from its place a second after the turn", left < 0.05f)
+    }
+
+    @Test
+    fun whileThePlayerKeepsTurningItNeverLeavesTheirView() {
+        val follower = PanelFollower(emptyRoom)
+        follower.step(player(-30f), frame)
+
+        for (i in 1..300) { // 120 degrees a second for a little over four seconds
+            val view = player(-30f, yawDegrees = i * 120f * frame)
+            assertTrue("frame $i", inView(follower, view, follower.step(view, frame)))
+        }
+    }
+
+    @Test
+    fun afterSteppingBackItComesAlongToItsUsualDistance() {
+        val follower = PanelFollower(emptyRoom)
+        follower.step(player(-30f), frame)
+        val steppedBack = player(-30f, at = Vec3(0f, 1.6f, 2.5f))
+
+        val place = follower.wait(steppedBack, seconds = 2f)
+
+        assertEquals(PanelPlacement.RESTING_DISTANCE, (place - steppedBack.position).length, tolerance)
+        assertTrue(inView(follower, steppedBack, place))
+    }
+
+    @Test
+    fun withAWallWhereItUsuallyRestsItTakesAnotherPlace() {
+        val wallOnTheLeft = RoomSight { from, to ->
+            val span = to - from
+            val t = (-0.15f - from.x) / span.x
+            if (span.x < 0f && t in 0f..1f) t * span.length else null
+        }
+        val follower = PanelFollower(wallOnTheLeft)
+        val view = player()
+
+        val place = follower.wait(view, seconds = 1f)
+
+        assertTrue("panel is at x=${place.x}, expected right of the player", place.x > 0.1f)
+        assertTrue(PanelPlacement.isReachable(view, PanelPlacement.frameAt(view, place, follower.size), 0f, wallOnTheLeft))
+    }
+
+    @Test
+    fun withNoPlaceClearItComesCloserAndGoesBackOutWhenThereIsRoomAgain() {
+        var boxedIn = true
+        val room = RoomSight { from, to -> if (boxedIn) closet(0.5f).firstObstacle(from, to) else null }
+        val follower = PanelFollower(room)
+        val view = player()
+
+        val close = follower.wait(view, seconds = 1.5f)
+
+        val distance = (close - view.position).length
+        assertTrue("it floats $distance m away in a closet half a metre deep", distance < 0.5f)
+        assertTrue(PanelPlacement.isReachable(view, PanelPlacement.frameAt(view, close, follower.size), 0f, room))
+
+        boxedIn = false
+        val out = follower.wait(view, seconds = 3f)
+
+        assertEquals(0f, (out - PanelPlacement.placeOf(view, usual, follower.size)).length, tolerance)
+        assertEquals(PanelPlacement.FARTHEST, follower.reach, tolerance)
+    }
+
+    @Test
+    fun aHeldPanelStaysWhereItWasPutUntilLetGo() {
+        val follower = PanelFollower(emptyRoom)
+        val view = player()
+        follower.step(view, frame)
+        val far = Vec3(0f, 1f, -6f)
+
+        follower.hold(far)
+        assertEquals(far, follower.wait(player(yawDegrees = 90f), seconds = 1f))
+
+        follower.release()
+        val back = follower.wait(view, seconds = 2f)
+        assertEquals(0f, (back - PanelPlacement.placeOf(view, usual, follower.size)).length, tolerance)
     }
 }
 
