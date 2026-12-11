@@ -145,4 +145,40 @@ class DominoPathTest {
         assertFalse(DominoPath.footprintsOverlap(first, sameWay))
         assertTrue(DominoPath.footprintsOverlap(first, sideways))
     }
+
+    @Test
+    fun aDominoFacingARoundThingCanStandCloserThanOneBesideIt() {
+        val bell = Vec3(0f, 0f, 0f)
+        val radius = 0.05f
+        // Facing the bell, the domino's thin side is toward it: half its thickness is 0.007.
+        val facingNear = DominoPose(Vec3(0f, 0f, -0.06f), yawDegrees = 0f)
+        val facingTooNear = DominoPose(Vec3(0f, 0f, -0.055f), yawDegrees = 0f)
+        // Passing beside it, the wide side is toward it: half its width is 0.0225.
+        val besideNear = DominoPose(Vec3(0.075f, 0f, 0f), yawDegrees = 0f)
+        val besideTooNear = DominoPose(Vec3(0.07f, 0f, 0f), yawDegrees = 0f)
+
+        assertFalse(DominoPath.footprintTouchesCircle(facingNear, bell, radius))
+        assertTrue(DominoPath.footprintTouchesCircle(facingTooNear, bell, radius))
+        assertFalse(DominoPath.footprintTouchesCircle(besideNear, bell, radius))
+        assertTrue(DominoPath.footprintTouchesCircle(besideTooNear, bell, radius))
+    }
+
+    @Test
+    fun aDominoStandingOnTheRoundThingTouchesIt() {
+        val onIt = DominoPose(Vec3(0.01f, 0f, 0.01f), yawDegrees = 37f)
+
+        assertTrue(DominoPath.footprintTouchesCircle(onIt, Vec3(0f, 0f, 0f), 0.05f))
+    }
+
+    @Test
+    fun aCornerOfATurnedDominoCountsToo() {
+        val bell = Vec3(0f, 0f, 0f)
+        // Centre 0.062 away on the diagonal: clear when square to the bell, touching when turned
+        // so that a corner points at it.
+        val square = DominoPose(Vec3(0.0438f, 0f, 0.0438f), yawDegrees = 45f)
+        val cornerOn = DominoPose(Vec3(0.0438f, 0f, 0.0438f), yawDegrees = 0f)
+
+        assertFalse(DominoPath.footprintTouchesCircle(square, bell, 0.05f))
+        assertTrue(DominoPath.footprintTouchesCircle(cornerOn, bell, 0.05f))
+    }
 }

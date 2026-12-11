@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripted runs on a clear patch of floor. each prints the settled line.
-# usage: tools/scenarios.sh [corner|hairpin|zigzag|curve|cross|all]
+# usage: tools/scenarios.sh [corner|hairpin|zigzag|curve|cross|bell|bellmiss|bellmid|all]
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 D="$HERE/tools/dev.sh"
@@ -43,6 +43,24 @@ curve()   {
   run curve
 }
 
+# a line that ends at the bell: the last domino must ring it
+bell()    {
+  fresh; spots "$(pt -0.6 0.0)" "$(pt 0.4 0.0)"; "$D" dbg bell "$(pt 0.48 0.0)"; run bell
+  echo "  bell: $(adb logcat -d -s Topple.World:I | grep -E "bell (at|rang)" | sed -E 's/.*Topple.World: //' | tr '\n' ' ' | cut -c1-170)"
+}
+
+# a bell away from the line: everything falls and the bell must stay silent
+bellmiss() {
+  fresh; spots "$(pt -0.6 0.0)" "$(pt 0.4 0.0)"; "$D" dbg bell "$(pt 0.4 0.6)"; run bellmiss
+  echo "  bellmiss: rang $(adb logcat -d -s Topple.World:I | grep -c "bell rang") times"
+}
+
+# a bell in the middle of the line: the run rings it and may stop there, which is still a win
+bellmid() {
+  fresh; spots "$(pt -0.6 0.0)" "$(pt 0.6 0.0)"; "$D" dbg bell "$(pt 0.0 0.0)"; run bellmid
+  echo "  bellmid: $(adb logcat -d -s Topple.World:I | grep -E "bell rang|stopped at" | sed -E 's/.*Topple.World: //' | tr '\n' ' ' | cut -c1-170)"
+}
+
 # a line that crosses itself. nothing may fall before go; the run may stop at the crossing,
 # and then the app must say where
 cross()   {
@@ -51,7 +69,7 @@ cross()   {
 }
 
 case "${1:-all}" in
-  corner|hairpin|zigzag|curve|cross) "$1" ;;
-  all) corner; hairpin; zigzag; curve; cross ;;
+  corner|hairpin|zigzag|curve|cross|bell|bellmiss|bellmid) "$1" ;;
+  all) corner; hairpin; zigzag; curve; cross; bell; bellmiss; bellmid ;;
   *) sed -n '2,3p' "$0" ;;
 esac

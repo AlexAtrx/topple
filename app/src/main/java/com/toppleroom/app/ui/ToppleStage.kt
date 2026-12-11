@@ -7,6 +7,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,6 +68,8 @@ fun ToppleStage() {
     }
     val lengths = LocalPhysicalLengthConverter.current
     val metresPerPixel = lengths.dpToLength(1.dp, LengthUnit.Meters) / LocalDensity.current.density
+    // What the next pinch on the room puts down: the bell while this is set, dominoes otherwise.
+    val placingBell = remember { mutableStateOf(false) }
     var phase by remember { mutableStateOf(RunPhase.EMPTY) }
     var canUndo by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Looking at your room") }
@@ -94,6 +97,7 @@ fun ToppleStage() {
                     "demo" -> buildDemoLine(world)
                     "spot" -> parsePoint(argument)?.let { world.addWaypoint(it) }
                     "curve" -> parsePoints(argument)?.let { world.addStroke(it) }
+                    "bell" -> parsePoint(argument)?.let { world.placeBell(it) }
                     "probe" ->
                         parsePoint(argument)?.let {
                             Log.i(TAG, "probe from $it: ${world.surfaceBelow(it.x, it.z, it.y)}")
@@ -108,6 +112,8 @@ fun ToppleStage() {
                     "hide" -> if (!placer.hide(hold = argument != "loose")) Log.w(TAG, "nothing to hide the panel behind")
                     "sight" -> Log.i(TAG, "sight: ${placer.describe()}")
                     "deaf" -> ignoreRoomPinches[0] = argument == "on"
+                    // A flat spot the player is looking at that a pinch can reach, for scripted tests.
+                    "look" -> Log.i(TAG, "look ${spotInView(viewpoint(headTracker, world), world, placer)}")
                     "aims" -> logAims(viewpoint(headTracker, world), placer, panelLayout)
                     // "x,y,z": where to aim an emulator tap so that the pinch lands on that point of the room
                     "aim" ->
@@ -154,7 +160,8 @@ fun ToppleStage() {
             phase = world.phase
             // Undo and Clear work in every phase: after a run they also stand the line back up.
             canUndo = world.undoCount > 0
-            status = statusLine(world, roomAllowed)
+            if (!world.canEdit) placingBell.value = false
+            status = statusLine(world, roomAllowed, placingBell.value)
         }
     }
 
@@ -165,7 +172,7 @@ fun ToppleStage() {
                     val content = contentHolder[0]
                     val event = events.firstOrNull()
                     if (content != null && event != null && !ignoreRoomPinches[0]) {
-                        onPointer(event, content, world, drawing, placer) { viewpoint(headTracker, world) }
+                        onPointer(event, content, world, drawing, placer, placingBell) { viewpoint(headTracker, world) }
                     }
                     false
                 }
@@ -190,6 +197,8 @@ fun ToppleStage() {
                     canGo = phase == RunPhase.READY,
                     canReset = phase == RunPhase.RUNNING || phase == RunPhase.SETTLED,
                     canUndo = canUndo,
+                    canPlace = phase != RunPhase.RUNNING,
+                    placingBell = placingBell.value,
                     layout = panelLayout,
                     onSized = { placer.size = PanelSize(it.width * metresPerPixel, it.height * metresPerPixel) },
                     onPinch = { held -> placer.pinch(held) },
@@ -197,6 +206,7 @@ fun ToppleStage() {
                     onReset = { world.reset() },
                     onUndo = { world.undo() },
                     onClear = { world.clear() },
+                    onBellTool = { placingBell.value = it },
                 )
             }
         },
@@ -211,6 +221,10 @@ private class DrawingGesture {
     var start: Vec3? = null
         private set
 
+    /** True when this pinch stands the bell where it began, false when it draws dominoes. */
+    var forBell = false
+        private set
+
     val points = ArrayList<Vec3>()
     private var length = 0f
 
@@ -221,8 +235,9 @@ private class DrawingGesture {
     val isCurve: Boolean
         get() = points.size >= 3 && length >= CURVE_THRESHOLD
 
-    fun begin(at: Vec3) {
+    fun begin(at: Vec3, forBell: Boolean = false) {
         start = at
+        this.forBell = forBell
         points.clear()
         points.add(at)
         length = 0f
@@ -241,6 +256,7 @@ private class DrawingGesture {
 
     fun end() {
         start = null
+        forBell = false
         points.clear()
         length = 0f
     }
@@ -258,6 +274,7 @@ private fun onPointer(
     world: ToppleWorld,
     drawing: DrawingGesture,
     placer: PanelPlacer,
+    placingBell: MutableState<Boolean>,
     head: () -> Viewpoint?,
 ) {
     // The position arrives in view pixels; the room and the pieces live in metres in the stage's space.
@@ -286,17 +303,20 @@ private fun onPointer(
                 placer.bringBack("a pinch meant for it landed on something real")
                 return
             }
-            if (world.isBuilding) {
+            if (world.canEdit) {
                 // At the moment of the pinch the position is the point on the surface being looked at.
                 val surface = world.surfaceBelow(position.x, position.z, position.y + RunPlan.DROP_CLEARANCE)
-                if (surface != null) drawing.begin(surface.point)
+                if (surface != null) drawing.begin(surface.point, forBell = placingBell.value)
             }
         }
         event.isUpEvent() -> {
             placer.pinch(false)
             val start = drawing.start
             if (start != null) {
-                if (drawing.isCurve) {
+                if (drawing.forBell) {
+                    Log.i(TAG, "pinch for the bell at $start (${event.kind})")
+                    if (world.placeBell(start)) placingBell.value = false
+                } else if (drawing.isCurve) {
                     Log.i(TAG, "drew a curve of ${drawing.points.size} points (${event.kind})")
                     world.addStroke(drawing.points.toList())
                 } else {
@@ -307,7 +327,7 @@ private fun onPointer(
             world.clearPreview()
             drawing.end()
         }
-        event.pressed && drawing.isActive -> {
+        event.pressed && drawing.isActive && !drawing.forBell -> {
             // While the pinch is held, the position is a point carried through the air by the
             // hand. The line follows the spot on the furniture that this point covers from where
             // the player is looking. Without a head position, fall back to the spot straight below.
@@ -338,6 +358,22 @@ private fun viewpoint(tracker: HMDTrackingProvider, world: ToppleWorld): Viewpoi
 }
 
 /**
+ * Debug: a flat spot of the room near the middle of the player's view with nothing, the panel
+ * included, in front of it. Null when they are not looking at anything flat.
+ */
+private fun spotInView(view: Viewpoint?, world: ToppleWorld, placer: PanelPlacer): Vec3? {
+    if (view == null) return null
+    val eye = view.position
+    for ((right, up) in listOf(0f to 0f, 0f to -0.2f, 0.25f to -0.2f, -0.25f to -0.2f, 0f to -0.4f, 0.25f to 0f, -0.25f to 0f)) {
+        val through = eye + view.forward + view.right * right + view.up * up
+        val spot = world.surfaceSeenThrough(eye, through)?.point ?: continue
+        val panelDistance = placer.frame.crossingDistance(eye, spot, margin = 0.3f)
+        if (panelDistance == null || panelDistance > (spot - eye).length) return spot
+    }
+    return null
+}
+
+/**
  * Debug: logs where to aim an emulator tap to pinch each button, as `aim <name> <x> <y>`. The
  * title is listed too: a part of the panel that is safe to pinch.
  */
@@ -353,33 +389,45 @@ private fun logAims(view: Viewpoint?, placer: PanelPlacer, layout: PanelLayout) 
     }
 }
 
-private fun statusLine(world: ToppleWorld, roomAllowed: Boolean): String =
-    when {
-        !roomAllowed -> "Topple needs permission to see your room's surfaces."
-        world.room.chunkCount == 0 -> "Looking at your room"
-        else ->
-            when (world.phase) {
-                RunPhase.EMPTY ->
-                    if (world.waypointCount == 0) {
-                        "Look at a table or the floor. Pinch to pick a spot, or pinch and drag to draw a line."
-                    } else {
-                        "Now pinch another spot, or pinch and drag to draw from here."
-                    }
-                RunPhase.READY ->
-                    "${world.pieceCount} dominoes. Keep drawing to extend the line, or press Go."
-                RunPhase.RUNNING -> "${world.fallenCount()} of ${world.pieceCount} down"
-                RunPhase.SETTLED -> {
-                    val fallen = world.fallenCount()
-                    when {
-                        fallen == world.pieceCount -> "All $fallen fell. Reset to run it again."
-                        world.stoppedAt != null ->
-                            "$fallen of ${world.pieceCount} fell. It stopped at the orange marker. " +
-                                "Undo and draw a way around that spot."
-                        else -> "$fallen of ${world.pieceCount} fell. Reset to try again."
-                    }
-                }
+private fun statusLine(world: ToppleWorld, roomAllowed: Boolean, placingBell: Boolean): String {
+    if (!roomAllowed) return "Topple needs permission to see your room's surfaces."
+    if (world.room.chunkCount == 0) return "Looking at your room"
+    if (placingBell) return "Pinch where the bell should stand."
+    val pieces = world.pieceCount
+    return when (world.phase) {
+        RunPhase.EMPTY ->
+            when {
+                world.hasBell && world.waypointCount == 0 ->
+                    "The bell is set. Pinch or draw a line of dominoes that ends next to it."
+                world.waypointCount == 0 ->
+                    "Look at a table or the floor. Pinch to pick a spot, or pinch and drag to draw a line."
+                else -> "Now pinch another spot, or pinch and drag to draw from here."
             }
+        RunPhase.READY ->
+            if (world.hasBell) "$pieces dominoes and a bell. Keep drawing, or press Go."
+            else "$pieces dominoes. Keep drawing to extend the line, or press Go."
+        RunPhase.RUNNING ->
+            if (world.bellRangAfter != null) "The bell rang!" else "${world.fallenCount()} of $pieces down"
+        RunPhase.SETTLED -> {
+            val fallen = world.fallenCount()
+            val rang = world.bellRangAfter
+            when {
+                rang != null ->
+                    "The bell rang after ${"%.1f".format(rang)} seconds, $fallen dominoes in. Reset to run it again."
+                world.hasBell && fallen == pieces ->
+                    "All $fallen fell, but nothing reached the bell. Undo, and end the line next to it."
+                world.hasBell && world.stoppedAt != null ->
+                    "$fallen of $pieces fell and the bell stayed silent. It stopped at the orange " +
+                        "marker. Undo and draw a way around that spot."
+                fallen == pieces -> "All $fallen fell. Reset to run it again."
+                world.stoppedAt != null ->
+                    "$fallen of $pieces fell. It stopped at the orange marker. " +
+                        "Undo and draw a way around that spot."
+                else -> "$fallen of $pieces fell. Reset to try again."
+            }
+        }
     }
+}
 
 /** Parses "x,y,z" in metres, as sent by the debug `spot` command. */
 private fun parsePoint(text: String?): Vec3? {

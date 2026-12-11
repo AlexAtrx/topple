@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pico.spatial.ui.design.Button
+import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.Text
 import com.toppleroom.app.core.PanelFrame
 import com.toppleroom.app.core.Vec3
@@ -43,6 +44,8 @@ internal class PanelLayout {
 /**
  * The floating panel: what to do next, and the four buttons.
  *
+ * @param canPlace true while the player may put pieces down.
+ * @param placingBell true while the next pinch on the room stands the bell there.
  * @param layout filled in with where things ended up, for debugging and scripted tests.
  * @param onSized told the panel's size in pixels whenever it changes.
  * @param onPinch told true when a pinch lands on the panel and false when it is released.
@@ -53,6 +56,8 @@ internal fun ControlPanel(
     canGo: Boolean,
     canReset: Boolean,
     canUndo: Boolean,
+    canPlace: Boolean,
+    placingBell: Boolean,
     layout: PanelLayout,
     onSized: (IntSize) -> Unit,
     onPinch: (Boolean) -> Unit,
@@ -60,6 +65,7 @@ internal fun ControlPanel(
     onReset: () -> Unit,
     onUndo: () -> Unit,
     onClear: () -> Unit,
+    onBellTool: (Boolean) -> Unit,
 ) {
     Column(
         modifier =
@@ -97,6 +103,24 @@ internal fun ControlPanel(
             PanelButton("Reset", canReset, layout, onReset)
             PanelButton("Undo", canUndo, layout, onUndo)
             PanelButton("Clear", canUndo, layout, onClear)
+        }
+        // What the next pinch on the room puts down. Dominoes unless one of these is switched on.
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            Box(Modifier.onGloballyPositioned { layout.parts["Bell"] = it.boundsInRoot().center }) {
+                Button(
+                    onClick = {
+                        Log.i(TAG, "button Bell pressed")
+                        onBellTool(!placingBell)
+                    },
+                    enabled = canPlace,
+                    // Lit up while the next pinch will stand the bell.
+                    colors =
+                        if (placingBell) ButtonDefaults.buttonColors(Color(0xFFFFC233), Color(0xFF1A1405))
+                        else ButtonDefaults.buttonColors(),
+                ) {
+                    Text(if (placingBell) "Pinch a spot for the bell" else "Bell", fontSize = 24.sp)
+                }
+            }
         }
     }
 }

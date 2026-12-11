@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # checks with real pinches that the control panel can be pressed wherever the player is.
 # the app must be running (tools/dev.sh run). moves the emulator camera and puts it back.
-# usage: tools/panel-check.sh [here|turned|moved|hidden|all]
+# usage: tools/panel-check.sh [here|bell|turned|moved|hidden|all]
 set -uo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck disable=SC1090
@@ -43,6 +43,22 @@ buttons() { # presses all four buttons and checks what each one did
   expect "pinch on Clear right after a run removes everything" "$($D press Clear; $D state)" "state EMPTY"
 }
 
+bell() { # the Bell button, then a pinch on a flat spot in view, must stand the bell there
+  echo "placing the bell by hand"
+  $D dbg clear; sleep 0.3
+  adb logcat -c; $D dbg look; sleep 0.6
+  spot="$(adb logcat -d -s Topple.Stage:I | sed -n -E 's/.*look Vec3\(x=([-0-9.E]+), y=([-0-9.E]+), z=([-0-9.E]+)\).*/\1,\2,\3/p' | tail -1)"
+  [ -n "$spot" ] || { echo "  FAIL  no flat spot in view to stand the bell on (look at the floor or a table)"; failed=1; return; }
+  $D press Bell >/dev/null
+  read -r x y <<<"$($D aim "$spot")"
+  $D gaze "$x" "$y"
+  adb logcat -c
+  $D tap "$x" "$y"; sleep 0.9
+  expect "pinch on Bell, then on the floor, stands the bell there" "$(adb logcat -d -s Topple.World:I)" "bell at"
+  $D park >/dev/null
+  $D dbg clear
+}
+
 here() { echo "from where the camera is now"; buttons; }
 
 turned() {
@@ -80,7 +96,8 @@ case "${1:-all}" in
   turned) turned ;;
   moved) moved ;;
   hidden) hidden ;;
-  all) here; turned; moved; hidden ;;
+  bell) bell ;;
+  all) here; bell; turned; moved; hidden ;;
   *) sed -n '2,4p' "$0"; exit 1 ;;
 esac
 [ "$failed" = 0 ] && echo "panel check passed" || { echo "panel check FAILED"; exit 1; }

@@ -3,12 +3,19 @@ package com.toppleroom.app.world
 import android.util.Log
 import com.pico.spatial.core.ecs.CollisionComponent
 import com.pico.spatial.core.ecs.Entity
+import com.pico.spatial.core.ecs.LoadType
 import com.pico.spatial.core.ecs.ModelEntity
+import com.pico.spatial.core.ecs.ObjectAudioComponent
 import com.pico.spatial.core.ecs.PhysicsVelocityComponent
 import com.pico.spatial.core.ecs.PhysicsWorldComponent
 import com.pico.spatial.core.ecs.RigidBodyComponent
 import com.pico.spatial.core.ecs.TransformComponent
+import com.pico.spatial.core.ecs.audio.AudioPlayerController
+import com.pico.spatial.core.ecs.audio.Directivity
+import com.pico.spatial.core.ecs.audio.DistanceAttenuationMode
+import com.pico.spatial.core.ecs.event.CollisionEvents
 import com.pico.spatial.core.ecs.event.SceneEvents
+import com.pico.spatial.core.ecs.resource.AudioResource
 import com.pico.spatial.core.ecs.resource.BlendingMode
 import com.pico.spatial.core.ecs.resource.MeshResource
 import com.pico.spatial.core.ecs.resource.PhysicallyBasedMaterial
@@ -34,6 +41,7 @@ import com.toppleroom.app.core.Palette
 import com.toppleroom.app.core.RunPlan
 import com.toppleroom.app.core.Vec3
 import kotlin.math.cos
+import kotlin.math.PI
 import kotlin.math.sin
 
 /** What the run is doing right now. */
@@ -102,6 +110,22 @@ class ToppleWorld {
         private set
     private val stopMarker = ArrayList<Entity>()
 
+    /** The bell the run is meant to reach, where it stands, and what listens for it being hit. */
+    private var bell: Entity? = null
+    private var bellAt: Vec3? = null
+    private var bellHits: Cancellable? = null
+    private var bellSound: AudioResource? = null
+    private var bellRing: AudioPlayerController? = null
+    private var bellSwell = 0f
+
+    /** True when the player has placed a bell. */
+    val hasBell: Boolean
+        get() = bellAt != null
+
+    /** How many seconds into the run the bell was rung, or null while it has not been. */
+    var bellRangAfter: Float? = null
+        private set
+
     /** Called every frame with the seconds since the last one, for things that follow the player. */
     var onFrame: ((Float) -> Unit)? = null
 
@@ -125,11 +149,18 @@ class ToppleWorld {
 
     /** How many steps Undo can take back. */
     val undoCount: Int
-        get() = plan.strokeCount
+        get() = plan.stepCount
 
-    /** True while the player may add or remove spots. */
+    /** True while nothing has been set in motion: every piece stands where it was put. */
     val isBuilding: Boolean
         get() = phase == RunPhase.EMPTY || phase == RunPhase.READY
+
+    /**
+     * True when the player may add to what they built. Only a run in full flight is left alone;
+     * adding to one that has finished first stands the line back up.
+     */
+    val canEdit: Boolean
+        get() = phase != RunPhase.RUNNING
 
     init {
         root.components.set(
@@ -160,6 +191,9 @@ class ToppleWorld {
         updates = null
         room.stop()
         clearPieces()
+        removeBell()
+        runCatching { bellSound?.close() }
+        bellSound = null
         clearMarkers()
         clearStopMarker()
         clearPreview()
@@ -200,7 +234,7 @@ class ToppleWorld {
      * @return true when the spot was accepted.
      */
     fun addWaypoint(point: Vec3): Boolean {
-        if (!isBuilding) return false
+        if (!canEdit) return false
         // Snap to the surface under the picked point, so a pinch on the side of a table edge or
         // on a domino still lands on top of the furniture.
         val snapped = surfaceBelow(point.x, point.z, point.y + RunPlan.DROP_CLEARANCE)
@@ -209,6 +243,7 @@ class ToppleWorld {
             return false
         }
         if (!plan.add(snapped.point)) return false
+        standAgainAfterARun()
         rebuild()
         Log.i(TAG, "spot ${plan.waypoints.size} at ${snapped.point}: ${dominoes.size} dominoes")
         return true
@@ -222,10 +257,31 @@ class ToppleWorld {
      */
     fun addStroke(points: List<Vec3>): Boolean {
         clearPreview()
-        if (!isBuilding) return false
+        if (!canEdit) return false
         if (!plan.addStroke(points)) return false
+        standAgainAfterARun()
         rebuild()
         Log.i(TAG, "curve of ${points.size} points: ${dominoes.size} dominoes")
+        return true
+    }
+
+    /**
+     * Stands the bell on the real surface at [point], or moves it there. The run is won when
+     * something knocks against it.
+     *
+     * @return true when the bell was placed.
+     */
+    fun placeBell(point: Vec3): Boolean {
+        if (!canEdit) return false
+        val snapped = surfaceBelow(point.x, point.z, point.y + RunPlan.DROP_CLEARANCE)
+        if (snapped == null || snapped.normal.y < MIN_FLATNESS) {
+            Log.i(TAG, "bell rejected: no flat surface under $point")
+            return false
+        }
+        plan.placeBell(snapped.point)
+        standAgainAfterARun()
+        rebuild()
+        Log.i(TAG, "bell at ${snapped.point}")
         return true
     }
 
@@ -363,6 +419,7 @@ class ToppleWorld {
         )
         setMarkersVisible(false)
         clearStopMarker()
+        bellRangAfter = null
         phase = RunPhase.RUNNING
         runSeconds = 0f
         lastFallen = 0
@@ -423,6 +480,7 @@ class ToppleWorld {
 
     private fun tick(deltaSeconds: Float) {
         onFrame?.invoke(deltaSeconds)
+        swellBell(deltaSeconds)
         if (phase != RunPhase.RUNNING) return
         runSeconds += deltaSeconds
         secondsSinceProgress += deltaSeconds
@@ -441,8 +499,133 @@ class ToppleWorld {
                 "settled: $fallen of ${dominoes.size} fell in " +
                     "${"%.2f".format(runSeconds - secondsSinceProgress)} s",
             )
-            if (fallen < dominoes.size) markWhereItStopped()
+            // A run that rang the bell did what it was built for, wherever it ended.
+            if (fallen < dominoes.size && bellRangAfter == null) markWhereItStopped()
         }
+    }
+
+    /** Makes the bell in the room match the plan: stands it, moves it or takes it away. */
+    private fun syncBell() {
+        val wanted = plan.bell
+        if (wanted == bellAt) return
+        removeBell()
+        if (wanted != null) standBell(wanted)
+    }
+
+    /**
+     * Builds the bell at [at]: a low base, a dome and a knob, about as wide as a domino is tall.
+     * It does not move; what matters is that something knocks against it.
+     */
+    private fun standBell(at: Vec3) {
+        val scene = root.scene ?: return
+        val domeCentre = BELL_BASE_HEIGHT + BELL_DOME_RADIUS * 0.6f
+        val entity = Entity()
+        entity.setName(BELL_NAME)
+        entity.components.set(
+            TransformComponent(
+                Vector3(at.x, at.y + domeCentre, at.z),
+                EulerAngles(0f, 0f, 0f),
+                Vector3(1f, 1f, 1f),
+            )
+        )
+        val brass =
+            PhysicallyBasedMaterial.create(BlendingMode.OPAQUE).apply {
+                setBaseColor(Color4(1f, 0.76f, 0.2f, 1f))
+                setRoughness(0.3f)
+                setMetallic(0.7f)
+            }
+        val dark =
+            PhysicallyBasedMaterial.create(BlendingMode.OPAQUE).apply {
+                setBaseColor(Color4(0.16f, 0.13f, 0.11f, 1f))
+                setRoughness(0.6f)
+                setMetallic(0.2f)
+            }
+        fun part(mesh: MeshResource, material: PhysicallyBasedMaterial, height: Float) {
+            val model = ModelEntity(mesh, material)
+            model.components[TransformComponent::class.java]?.setPosition(Vector3(0f, height - domeCentre, 0f))
+            entity.addChild(model)
+            mesh.close()
+        }
+        part(MeshResource.createCylinder(BELL_BASE_HEIGHT, BELL_BASE_RADIUS), dark, BELL_BASE_HEIGHT / 2f)
+        part(MeshResource.createSphere(BELL_DOME_RADIUS), brass, domeCentre)
+        part(MeshResource.createSphere(BELL_KNOB_RADIUS), dark, domeCentre + BELL_DOME_RADIUS)
+        brass.close()
+        dark.close()
+
+        val shape = ShapeResource.createSphere(BELL_REACH)
+        val surface = PhysicsMaterialResource(0.6f, 0.5f, 0.2f)
+        // No RigidBodyComponent: a collider without one is static.
+        entity.components.set(
+            CollisionComponent(
+                listOf(shape),
+                surface,
+                CollisionResponseMode.COLLIDER_FULL,
+                Layers.GOAL_FILTER,
+                CollisionInfoDetailLevel.BRIEF,
+            )
+        )
+        shape.close()
+        surface.close()
+        // The ring comes from where the bell stands.
+        entity.components.set(
+            ObjectAudioComponent(1f, Directivity(0f, 0f), DistanceAttenuationMode.FIXED, 0.3f)
+        )
+        piecesRoot.addChild(entity)
+        bell = entity
+        bellAt = at
+        bellHits =
+            scene.subscribe(CollisionEvents.Enter::class.java, entity) { hit ->
+                val other = if (hit.entityA == entity) hit.entityB else hit.entityA
+                ringBell(other?.getName().orEmpty())
+            }
+        if (bellSound == null) {
+            bellSound =
+                runCatching { AudioResource.load("bell", "asset://audio/bell.wav", LoadType.FROM_ASSETS) }
+                    .onFailure { Log.w(TAG, "the bell has no sound", it) }
+                    .getOrNull()
+        }
+    }
+
+    /** Something touched the bell. The first touch of a run by one of the pieces is the win. */
+    private fun ringBell(by: String) {
+        if (phase != RunPhase.RUNNING || bellRangAfter != null) return
+        if (!by.startsWith(DOMINO_PREFIX)) return
+        bellRangAfter = runSeconds
+        bellSwell = BELL_SWELL_SECONDS
+        Log.i(TAG, "bell rang after ${"%.2f".format(runSeconds)} s, struck by $by")
+        val sound = bellSound ?: return
+        runCatching {
+                bellRing?.close()
+                bellRing = bell?.playAudio(sound)
+            }
+            .onFailure { Log.w(TAG, "could not play the bell", it) }
+    }
+
+    /** The bell swells for a moment when it rings, so the win is seen as well as heard. */
+    private fun swellBell(deltaSeconds: Float) {
+        if (bellSwell <= 0f) return
+        bellSwell = maxOf(0f, bellSwell - deltaSeconds)
+        val size = 1f + BELL_SWELL * sin(PI.toFloat() * (1f - bellSwell / BELL_SWELL_SECONDS))
+        bell?.components?.get(TransformComponent::class.java)?.setScaleVector(Vector3(size, size, size))
+    }
+
+    private fun removeBell() {
+        bellHits?.cancel()
+        bellHits = null
+        runCatching { bellRing?.close() }
+        bellRing = null
+        bell?.destroy()
+        bell = null
+        bellAt = null
+        bellRangAfter = null
+        bellSwell = 0f
+    }
+
+    /** True when a domino standing at [pose] would stand on or against the bell. */
+    private fun standsOnBell(pose: DominoPose): Boolean {
+        val at = bellAt ?: return false
+        if (kotlin.math.abs(pose.base.y - at.y) > DominoSpec.HEIGHT) return false
+        return DominoPath.footprintTouchesCircle(pose, at, BELL_REACH + BELL_GAP)
     }
 
     /**
@@ -486,6 +669,7 @@ class ToppleWorld {
     /** Works out where dominoes stand for the current plan, then stands them up. */
     private fun rebuild() {
         val started = System.nanoTime()
+        syncBell()
         val places = ArrayList<Footing>()
         for (drop in plan.dominoDrops()) standingPlace(drop, places)?.let { places.add(it) }
         layout = places
@@ -510,6 +694,7 @@ class ToppleWorld {
             val x = drop.x + forwardX * nudge
             val z = drop.z + forwardZ * nudge
             val footing = footingAt(x, z, drop.yawDegrees, drop.fromHeight) ?: continue
+            if (standsOnBell(footing.pose)) continue
             // Where the line crosses itself, a place may already hold a domino of the earlier pass.
             if (taken.none { DominoPath.footprintsOverlap(it.pose, footing.pose) }) return footing
         }
@@ -603,6 +788,7 @@ class ToppleWorld {
         }
         for (i in keep until layout.size) standUp(i, layout[i])
         clearStopMarker()
+        bellRangAfter = null
         refreshMarkers()
         phase = if (dominoes.isEmpty()) RunPhase.EMPTY else RunPhase.READY
         runSeconds = 0f
@@ -780,6 +966,22 @@ class ToppleWorld {
         const val STOP_BEACON_RADIUS = 0.005f
         const val STOP_BEACON_HEIGHT = 0.16f
         const val STOP_BEACON_LIFT = 0.24f
+
+        const val BELL_NAME = "bell"
+        const val BELL_BASE_RADIUS = 0.045f
+        const val BELL_BASE_HEIGHT = 0.012f
+        const val BELL_DOME_RADIUS = 0.036f
+        const val BELL_KNOB_RADIUS = 0.008f
+
+        /** How far from its middle the bell can be struck: a little more than the dome, to take in the base. */
+        const val BELL_REACH = 0.045f
+
+        /** Free floor kept between the bell and the nearest domino, in metres. */
+        const val BELL_GAP = 0.008f
+
+        /** How much and for how long the bell swells when it rings. */
+        const val BELL_SWELL = 0.3f
+        const val BELL_SWELL_SECONDS = 0.45f
 
         const val PUSH_SPEED = 0.25f // m/s
         const val PUSH_SPIN = 6f // rad/s

@@ -110,6 +110,26 @@ object DominoPath {
         return true
     }
 
+    /**
+     * True when the footprint of a domino standing at [pose] comes within [radius] metres of
+     * [centre] (heights ignored): the domino would stand on or against a round thing there.
+     */
+    fun footprintTouchesCircle(pose: DominoPose, centre: Vec3, radius: Float): Boolean {
+        val yaw = Math.toRadians(pose.yawDegrees.toDouble())
+        val forwardX = sin(yaw).toFloat()
+        val forwardZ = cos(yaw).toFloat()
+        val dx = centre.x - pose.base.x
+        val dz = centre.z - pose.base.z
+        // The circle's centre as the domino sees it, and the nearest point of the footprint to it.
+        val ahead = dx * forwardX + dz * forwardZ
+        val aside = dx * forwardZ - dz * forwardX
+        val nearestAhead = ahead.coerceIn(-DominoSpec.THICKNESS / 2f, DominoSpec.THICKNESS / 2f)
+        val nearestAside = aside.coerceIn(-DominoSpec.WIDTH / 2f, DominoSpec.WIDTH / 2f)
+        val gapAhead = ahead - nearestAhead
+        val gapAside = aside - nearestAside
+        return gapAhead * gapAhead + gapAside * gapAside <= radius * radius
+    }
+
     /** How far a footprint facing [yawDegrees] extends from its centre in the direction ([ax], [az]). */
     private fun reachAlong(yawDegrees: Float, ax: Float, az: Float, along: Float, across: Float): Float {
         val yaw = Math.toRadians(yawDegrees.toDouble())

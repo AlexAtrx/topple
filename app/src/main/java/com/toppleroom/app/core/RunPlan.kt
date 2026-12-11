@@ -1,25 +1,38 @@
 package com.toppleroom.app.core
 
 /**
- * What the player has drawn so far, as a list of strokes in the order they were made.
+ * What the player has built so far, as a list of steps in the order they were made.
  *
- * A stroke is either a single picked spot (a pinch) or a curve drawn by pinching and dragging.
- * All strokes are joined end to end into one line, corners are rounded, and dominoes are laid
- * along the result.
+ * A step is a stroke of the domino line (a single picked spot, or a curve drawn by pinching and
+ * dragging) or the placing of the bell. All strokes are joined end to end into one line, corners
+ * are rounded, and dominoes are laid along the result. Undo takes back one step at a time.
  */
 class RunPlan {
-    private val strokes = ArrayList<List<Vec3>>()
+    private sealed interface Step
+
+    private data class Stroke(val points: List<Vec3>) : Step
+
+    private data class Bell(val at: Vec3) : Step
+
+    private val steps = ArrayList<Step>()
 
     /** Every point of every stroke, in order. Each one lies on a real surface. */
     val waypoints: List<Vec3>
-        get() = strokes.flatten()
+        get() = steps.filterIsInstance<Stroke>().flatMap { it.points }
+
+    /**
+     * Where the bell stands, or null when the player has not placed one. Placing it again moves
+     * it, and undoing that puts it back where it stood before.
+     */
+    val bell: Vec3?
+        get() = steps.filterIsInstance<Bell>().lastOrNull()?.at
 
     val isEmpty: Boolean
-        get() = strokes.isEmpty()
+        get() = steps.isEmpty()
 
-    /** How many things the player can still undo. */
-    val strokeCount: Int
-        get() = strokes.size
+    /** How many steps the player can still undo. */
+    val stepCount: Int
+        get() = steps.size
 
     /**
      * Adds a single spot. A spot that almost coincides with the end of the line is ignored,
@@ -30,7 +43,7 @@ class RunPlan {
     fun add(point: Vec3): Boolean {
         val last = waypoints.lastOrNull()
         if (last != null && last.horizontalDistanceTo(point) < MIN_LEG) return false
-        strokes.add(listOf(point))
+        steps.add(Stroke(listOf(point)))
         return true
     }
 
@@ -50,19 +63,24 @@ class RunPlan {
         val start = last ?: shaped.firstOrNull() ?: return false
         if (PathShaper.length(listOf(start) + shaped) < MIN_LEG) return false
         if (shaped.isEmpty()) return false
-        strokes.add(shaped)
+        steps.add(Stroke(shaped))
         return true
     }
 
-    /** Removes the most recent spot or curve. @return true when there was one to remove. */
+    /** Stands the bell at [at], moving it there if it already stands somewhere. */
+    fun placeBell(at: Vec3) {
+        steps.add(Bell(at))
+    }
+
+    /** Takes back the most recent step. @return true when there was one to take back. */
     fun undo(): Boolean {
-        if (strokes.isEmpty()) return false
-        strokes.removeAt(strokes.lastIndex)
+        if (steps.isEmpty()) return false
+        steps.removeAt(steps.lastIndex)
         return true
     }
 
     fun clear() {
-        strokes.clear()
+        steps.clear()
     }
 
     /**

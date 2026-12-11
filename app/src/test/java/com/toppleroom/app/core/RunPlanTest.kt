@@ -112,7 +112,7 @@ class RunPlanTest {
         val curve = (1..30).map { Vec3(it * 0.03f, 0f, 0.3f * kotlin.math.sin(it * 0.1f)) }
 
         assertTrue(plan.addStroke(curve))
-        assertEquals(2, plan.strokeCount)
+        assertEquals(2, plan.stepCount)
         assertTrue(plan.waypoints.size > 2)
 
         assertTrue(plan.undo())
@@ -160,5 +160,59 @@ class RunPlanTest {
 
         assertTrue(plan.isEmpty)
         assertTrue(plan.dominoDrops().isEmpty())
+    }
+
+    @Test
+    fun theBellIsAStepOfItsOwnAndLeavesTheLineAlone() {
+        val plan = RunPlan()
+        plan.add(Vec3(0f, 0f, 0f))
+        plan.add(Vec3(1f, 0f, 0f))
+        val before = plan.dominoDrops()
+
+        plan.placeBell(Vec3(1.1f, 0f, 0f))
+
+        assertEquals(Vec3(1.1f, 0f, 0f), plan.bell)
+        assertEquals(3, plan.stepCount)
+        assertEquals(before, plan.dominoDrops())
+    }
+
+    @Test
+    fun placingTheBellAgainMovesItAndUndoPutsItBack() {
+        val plan = RunPlan()
+        plan.placeBell(Vec3(1f, 0f, 0f))
+        plan.placeBell(Vec3(2f, 0f, 0f))
+        assertEquals(Vec3(2f, 0f, 0f), plan.bell)
+
+        plan.undo()
+        assertEquals(Vec3(1f, 0f, 0f), plan.bell)
+
+        plan.undo()
+        assertEquals(null, plan.bell)
+        assertTrue(plan.isEmpty)
+    }
+
+    @Test
+    fun undoTakesBackWhicheverStepCameLast() {
+        val plan = RunPlan()
+        plan.add(Vec3(0f, 0f, 0f))
+        plan.placeBell(Vec3(1f, 0f, 0f))
+        plan.add(Vec3(0.5f, 0f, 0f))
+
+        plan.undo()
+
+        assertEquals(1, plan.waypoints.size)
+        assertEquals(Vec3(1f, 0f, 0f), plan.bell)
+    }
+
+    @Test
+    fun clearRemovesTheBellToo() {
+        val plan = RunPlan()
+        plan.add(Vec3(0f, 0f, 0f))
+        plan.placeBell(Vec3(1f, 0f, 0f))
+
+        plan.clear()
+
+        assertEquals(null, plan.bell)
+        assertTrue(plan.isEmpty)
     }
 }
