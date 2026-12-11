@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # dev helper: build, install, launch and drive the app in the pico emulator.
-# usage: tools/dev.sh <build|test|install|launch|run|dbg|tap|drag|log|state|flat|shot> [args]
+# usage: tools/dev.sh <build|test|install|launch|run|dbg|tap|drag|gaze|aim|aims|park|press|log|state|flat|shot> [args]
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -12,6 +12,10 @@ APK="$HERE/app/build/outputs/apk/debug/app-debug.apk"
 
 cmd="${1:-help}"
 [ $# -gt 0 ] && shift
+
+in_view() { # true when the tap coordinates x y lie inside the emulator's view
+  python3 -c "import sys; sys.exit(0 if all(0.02 < float(v) < 0.98 for v in sys.argv[1:]) else 1)" "$1" "$2"
+}
 
 case "$cmd" in
   build)   (cd "$HERE" && ./gradlew --no-daemon -q assembleDebug) ;;
@@ -41,6 +45,40 @@ case "$cmd" in
     ;;
   tap)     pico-cli emulator input tap --source eye_hand --x "$1" --y "$2" >/dev/null ;;
   drag)    pico-cli emulator input drag "$1" --source eye_hand >/dev/null ;;
+  aims)    # prints "name x y" for the title and each button of the panel: where a tap must aim to pinch it
+    adb logcat -c; "$0" dbg aims; sleep 0.6
+    adb logcat -d -s Topple.Stage:I | sed -n -E 's/.*Topple.Stage: aim ([A-Za-z]+) ([-0-9.E]+) ([-0-9.E]+)$/\1 \2 \3/p' ;;
+  aim)     # prints the tap coordinates "x y" that send a pinch to the room point "x,y,z"
+    adb logcat -c; "$0" dbg aim "$1"; sleep 0.5
+    adb logcat -d -s Topple.Stage:I | sed -n -E 's/.*Topple.Stage: aim point ([-0-9.E]+) ([-0-9.E]+)$/\1 \2/p' | tail -1 ;;
+  gaze)    # moves the injected gaze to a tap position without pinching anything in the room.
+           # needed because the first tap after the gaze changes target repeats the previous press.
+    "$0" dbg deaf on; sleep 0.2
+    "$0" tap "$1" "$2"; sleep 0.5
+    "$0" dbg deaf off; sleep 0.2 ;;
+  park)    # rests the injected gaze on the panel's title, where a repeated press does nothing
+    read -r _ x y <<<"$("$0" aims | grep '^title ')"
+    [ -n "$x" ] || { echo "panel not found"; exit 1; }
+    in_view "$x" "$y" || { echo "the panel's title is outside the emulator's view"; exit 1; }
+    "$0" gaze "$x" "$y" ;;
+  press)   # pinches a panel button with a real pinch and says whether the button took it
+    for try in 1 2 3; do
+      "$0" park >/dev/null || true
+      read -r _ x y <<<"$("$0" aims | grep "^$1 ")"
+      [ -n "$x" ] || { echo "no button called $1"; exit 1; }
+      in_view "$x" "$y" || { echo "  try $try: button $1 is outside the emulator's view"; sleep 1.5; continue; }
+      adb logcat -c
+      "$0" tap "$x" "$y"; sleep 0.9
+      if adb logcat -d -s Topple.Panel:I | grep -q "button $1 pressed"; then
+        echo "pressed $1 (try $try)"
+        sleep 0.4
+        "$0" park >/dev/null || true # so that a later tap on the room does not press the button again
+        exit 0
+      fi
+      echo "  try $try: $(adb logcat -d -s Topple.Panel:I Topple.Stage:I | grep -E 'pinch (on the panel|for the panel landed|on room)' | tail -1 | sed -E 's/.*Topple\.[A-Za-z]+: //' | cut -c1-150)"
+      sleep 0.8
+    done
+    echo "FAILED to press $1"; exit 1 ;;
   log)     adb logcat -d | grep -E "Topple\.|FATAL EXCEPTION|AndroidRuntime: " | sed -E 's/^[0-9-]+ //; s/ +[0-9]+ +[0-9]+ [IEWD] / /' ;;
   state)   "$0" dbg state; sleep 0.5; adb logcat -d -s Topple.Stage:I | grep "state " | tail -1 | sed -E 's/.*Topple.Stage: //' ;;
   flat)    # prints "centreX centreZ side height" of the largest clear floor square near the player
