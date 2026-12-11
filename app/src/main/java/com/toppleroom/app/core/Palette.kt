@@ -6,14 +6,17 @@ import kotlin.math.abs
 data class Rgb(val r: Float, val g: Float, val b: Float)
 
 object Palette {
+    /** How many pieces it takes for the colours to come back round to the start. */
+    const val RUN_PERIOD = 72
+
     /**
-     * Colour for piece number [index] out of [count] in a run: a rainbow sweep, so the eye can
-     * follow the chain reaction as it travels.
+     * Colour for piece number [index] in a run: a rainbow that advances a little with every
+     * piece, so the eye can follow the chain reaction as it travels. It depends only on the
+     * index, so extending a line never recolours the pieces already standing.
      */
-    fun runColor(index: Int, count: Int): Rgb {
-        val t = if (count <= 1) 0f else index.toFloat() / (count - 1)
-        // Sweep from warm red through to violet; stop short of wrapping back to red.
-        return hsv(hueDegrees = 5f + t * 280f, saturation = 0.72f, value = 0.95f)
+    fun runColor(index: Int): Rgb {
+        val step = ((index % RUN_PERIOD) + RUN_PERIOD) % RUN_PERIOD
+        return hsv(hueDegrees = step * 360f / RUN_PERIOD, saturation = 0.72f, value = 0.95f)
     }
 
     /** Standard HSV to RGB. [hueDegrees] wraps; [saturation] and [value] are 0..1. */

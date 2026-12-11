@@ -23,6 +23,9 @@ object DominoSpec {
  */
 data class DominoPose(val base: Vec3, val yawDegrees: Float)
 
+/** A pose together with the index of the leg of the drawn line it sits on. */
+data class PlacedOnLeg(val pose: DominoPose, val leg: Int)
+
 object DominoPath {
     /**
      * Turns a hand-drawn polyline into evenly spaced domino poses.
@@ -31,22 +34,38 @@ object DominoPath {
      * direction of travel, taken from its neighbours so that curves fan out smoothly.
      * Returns an empty list when the line is shorter than one spacing.
      */
-    fun layOut(waypoints: List<Vec3>, spacing: Float = DominoSpec.SPACING): List<DominoPose> {
+    fun layOut(waypoints: List<Vec3>, spacing: Float = DominoSpec.SPACING): List<DominoPose> =
+        layOutWithLegs(waypoints, spacing).map { it.pose }
+
+    /**
+     * Like [layOut], but each pose also says which leg of the line it came from (leg `i` runs
+     * from waypoint `i` to waypoint `i + 1`). Callers use the leg to decide which surface a
+     * domino belongs on when a line steps from one height to another.
+     */
+    fun layOutWithLegs(
+        waypoints: List<Vec3>,
+        spacing: Float = DominoSpec.SPACING,
+    ): List<PlacedOnLeg> {
         require(spacing > 0f) { "spacing must be positive" }
-        val points = resample(waypoints, spacing)
-        if (points.size < 2) return emptyList()
-        return points.mapIndexed { i, point ->
-            val before = points[maxOf(i - 1, 0)]
-            val after = points[minOf(i + 1, points.lastIndex)]
-            DominoPose(point, headingDegrees(before, after))
+        val samples = resampleWithLegs(waypoints, spacing)
+        if (samples.size < 2) return emptyList()
+        return samples.mapIndexed { i, sample ->
+            val before = samples[maxOf(i - 1, 0)].point
+            val after = samples[minOf(i + 1, samples.lastIndex)].point
+            PlacedOnLeg(DominoPose(sample.point, headingDegrees(before, after)), sample.leg)
         }
     }
 
     /** Points every [spacing] metres of horizontal travel along [waypoints], starting at the first. */
-    fun resample(waypoints: List<Vec3>, spacing: Float): List<Vec3> {
+    fun resample(waypoints: List<Vec3>, spacing: Float): List<Vec3> =
+        resampleWithLegs(waypoints, spacing).map { it.point }
+
+    private class Sample(val point: Vec3, val leg: Int)
+
+    private fun resampleWithLegs(waypoints: List<Vec3>, spacing: Float): List<Sample> {
         if (waypoints.isEmpty()) return emptyList()
-        val out = ArrayList<Vec3>()
-        out.add(waypoints.first())
+        val out = ArrayList<Sample>()
+        out.add(Sample(waypoints.first(), 0))
         var carried = 0f // distance already travelled since the last emitted point
         for (i in 1 until waypoints.size) {
             val a = waypoints[i - 1]
@@ -55,7 +74,7 @@ object DominoPath {
             if (segment < 1e-6f) continue
             var along = spacing - carried
             while (along <= segment + 1e-6f) {
-                out.add(Vec3.lerp(a, b, (along / segment).coerceIn(0f, 1f)))
+                out.add(Sample(Vec3.lerp(a, b, (along / segment).coerceIn(0f, 1f)), i - 1))
                 along += spacing
             }
             carried = segment - (along - spacing)

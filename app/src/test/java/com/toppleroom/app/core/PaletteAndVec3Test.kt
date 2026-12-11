@@ -22,15 +22,19 @@ class PaletteAndVec3Test {
     }
 
     @Test
-    fun runColoursStayInRangeAndDifferAlongTheRun() {
-        val count = 40
-        val colors = (0 until count).map { Palette.runColor(it, count) }
+    fun runColoursStayInRangeAndChangeFromPieceToPiece() {
+        val colors = (0 until Palette.RUN_PERIOD).map { Palette.runColor(it) }
 
         colors.forEach { c ->
             assertTrue(c.r in 0f..1f && c.g in 0f..1f && c.b in 0f..1f)
         }
-        assertNotEquals(colors.first(), colors.last())
-        assertEquals(Palette.runColor(0, 1), Palette.runColor(0, 40)) // a single piece gets the first colour
+        assertEquals("every piece in one period has its own colour", Palette.RUN_PERIOD, colors.toSet().size)
+    }
+
+    @Test
+    fun runColoursRepeatAfterOnePeriodSoLongLinesKeepTheirColours() {
+        assertEquals(Palette.runColor(3), Palette.runColor(3 + Palette.RUN_PERIOD))
+        assertNotEquals(Palette.runColor(0), Palette.runColor(Palette.RUN_PERIOD / 2))
     }
 
     @Test
