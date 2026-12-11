@@ -29,6 +29,7 @@ import com.pico.spatial.ui.foundation.gesture.TargetEntity
 import com.pico.spatial.ui.foundation.gesture.detectSpatialPointerEvent
 import com.pico.spatial.ui.platform.LengthUnit
 import com.pico.spatial.ui.platform.LocalPhysicalLengthConverter
+import com.toppleroom.app.core.PanelParts
 import com.toppleroom.app.core.PanelSize
 import com.toppleroom.app.core.RoomSight
 import com.toppleroom.app.core.RunPlan
@@ -49,6 +50,7 @@ import kotlinx.coroutines.delay
 private const val TAG = "Topple.Stage"
 private const val SPATIAL_DATA = "com.picovr.permission.SPATIAL_DATA"
 private const val PANEL_ID = "controls"
+private const val PANEL_TAG = "Topple.Panel"
 
 /** The whole experience: the room-sized play space plus a floating control panel. */
 @Composable
@@ -62,7 +64,7 @@ fun ToppleStage() {
     // Debug: while set, pinches on the room are ignored, so a scripted test can move the
     // emulator's gaze without drawing anything.
     val ignoreRoomPinches = remember { booleanArrayOf(false) }
-    val panelLayout = remember { PanelLayout() }
+    val panelParts = remember { PanelParts() }
     val placer = remember {
         PanelPlacer({ viewpoint(headTracker, world) }, RoomSight { from, to -> world.roomDistance(from, to) })
     }
@@ -70,8 +72,23 @@ fun ToppleStage() {
     val metresPerPixel = lengths.dpToLength(1.dp, LengthUnit.Meters) / LocalDensity.current.density
     // What the next pinch on the room puts down: the bell while this is set, dominoes otherwise.
     val placingBell = remember { mutableStateOf(false) }
-    var phase by remember { mutableStateOf(RunPhase.EMPTY) }
-    var canUndo by remember { mutableStateOf(false) }
+    // The buttons that can be pressed right now, kept in step with the world a few times a second.
+    var enabled by remember { mutableStateOf(emptySet<String>()) }
+
+    // The one place a button's press is acted on, whether the pinch reached the button itself or
+    // was caught by something real in front of the panel and matched to the button afterwards.
+    val press: (String, Boolean) -> Unit = { button, throughSomething ->
+        if (button in enabledButtons(world)) {
+            Log.i(PANEL_TAG, "button $button pressed" + if (throughSomething) " through something real" else "")
+            when (button) {
+                PanelButtons.GO -> world.go()
+                PanelButtons.RESET -> world.reset()
+                PanelButtons.UNDO -> world.undo()
+                PanelButtons.CLEAR -> world.clear()
+                PanelButtons.BELL -> placingBell.value = !placingBell.value
+            }
+        }
+    }
     var status by remember { mutableStateOf("Looking at your room") }
     var roomAllowed by remember {
         mutableStateOf(
@@ -103,18 +120,14 @@ fun ToppleStage() {
                             Log.i(TAG, "probe from $it: ${world.surfaceBelow(it.x, it.z, it.y)}")
                         }
                     "head" -> Log.i(TAG, "head ${viewpoint(headTracker, world)}")
-                    // "x,y,z" holds the panel there; with no argument it goes back to looking after itself.
-                    "panel" ->
-                        parsePoint(argument)?.let { placer.put(it, hold = true) }
-                            ?: placer.bringBack("asked to by a debug command")
-                    // Puts the panel behind the nearest wall or piece of furniture, where pinches
-                    // cannot reach it. "loose" leaves it free to come back out by itself.
-                    "hide" -> if (!placer.hide(hold = argument != "loose")) Log.w(TAG, "nothing to hide the panel behind")
+                    // "metres" holds the panel that far from the eyes, even behind a wall; with no
+                    // argument it goes back to choosing its own distance.
+                    "panel" -> placer.hold(argument?.toFloatOrNull())
                     "sight" -> Log.i(TAG, "sight: ${placer.describe()}")
                     "deaf" -> ignoreRoomPinches[0] = argument == "on"
                     // A flat spot the player is looking at that a pinch can reach, for scripted tests.
                     "look" -> Log.i(TAG, "look ${spotInView(viewpoint(headTracker, world), world, placer)}")
-                    "aims" -> logAims(viewpoint(headTracker, world), placer, panelLayout)
+                    "aims" -> logAims(viewpoint(headTracker, world), placer, panelParts, argument == "mark", world)
                     // "x,y,z": where to aim an emulator tap so that the pinch lands on that point of the room
                     "aim" ->
                         parsePoint(argument)?.let { point ->
@@ -157,9 +170,7 @@ fun ToppleStage() {
                 announced = true
                 Log.i(TAG, "room ready: ${world.room.chunkCount} chunks")
             }
-            phase = world.phase
-            // Undo and Clear work in every phase: after a run they also stand the line back up.
-            canUndo = world.undoCount > 0
+            enabled = enabledButtons(world)
             if (!world.canEdit) placingBell.value = false
             status = statusLine(world, roomAllowed, placingBell.value)
         }
@@ -172,17 +183,16 @@ fun ToppleStage() {
                     val content = contentHolder[0]
                     val event = events.firstOrNull()
                     if (content != null && event != null && !ignoreRoomPinches[0]) {
-                        onPointer(event, content, world, drawing, placer, placingBell) { viewpoint(headTracker, world) }
+                        onPointer(event, content, world, drawing, placer, panelParts, placingBell, press) {
+                            viewpoint(headTracker, world)
+                        }
                     }
                     false
                 }
             },
         initial = { content, attachments ->
             contentHolder[0] = content
-            attachments.entity(PANEL_ID)?.let { panel ->
-                placer.show(panel)
-                content.addEntity(panel)
-            }
+            attachments.entity(PANEL_ID)?.let { panel -> content.addEntity(placer.mount(panel)) }
             content.addEntity(world.root)
             world.attach(roomAllowed)
         },
@@ -194,23 +204,30 @@ fun ToppleStage() {
             AttachmentPanel(PANEL_ID) {
                 ControlPanel(
                     status = status,
-                    canGo = phase == RunPhase.READY,
-                    canReset = phase == RunPhase.RUNNING || phase == RunPhase.SETTLED,
-                    canUndo = canUndo,
-                    canPlace = phase != RunPhase.RUNNING,
+                    enabled = enabled,
                     placingBell = placingBell.value,
-                    layout = panelLayout,
+                    parts = panelParts,
                     onSized = { placer.size = PanelSize(it.width * metresPerPixel, it.height * metresPerPixel) },
                     onPinch = { held -> placer.pinch(held) },
-                    onGo = { world.go() },
-                    onReset = { world.reset() },
-                    onUndo = { world.undo() },
-                    onClear = { world.clear() },
-                    onBellTool = { placingBell.value = it },
+                    onPress = { button -> press(button, false) },
                 )
             }
         },
     )
+}
+
+/**
+ * The buttons that do something in the world's present state. Undo and Clear work in every
+ * phase: after a run they also stand the line back up.
+ */
+private fun enabledButtons(world: ToppleWorld): Set<String> = buildSet {
+    if (world.phase == RunPhase.READY) add(PanelButtons.GO)
+    if (world.phase == RunPhase.RUNNING || world.phase == RunPhase.SETTLED) add(PanelButtons.RESET)
+    if (world.undoCount > 0) {
+        add(PanelButtons.UNDO)
+        add(PanelButtons.CLEAR)
+    }
+    if (world.canEdit) add(PanelButtons.BELL)
 }
 
 /**
@@ -274,7 +291,9 @@ private fun onPointer(
     world: ToppleWorld,
     drawing: DrawingGesture,
     placer: PanelPlacer,
+    parts: PanelParts,
     placingBell: MutableState<Boolean>,
+    press: (String, Boolean) -> Unit,
     head: () -> Viewpoint?,
 ) {
     // The position arrives in view pixels; the room and the pieces live in metres in the stage's space.
@@ -295,12 +314,14 @@ private fun onPointer(
             val target = event.targetedEntity?.getName().orEmpty()
             if (!target.startsWith(RoomColliders.NAME_PREFIX)) return
             // A pinch lands on the first thing in its way. One that was on its way to the panel
-            // and met a wall or a leaf first is not a request for a domino on that wall: bring
-            // the panel out from behind it instead.
+            // and met a wall or a leaf first is not a request for a domino on that wall: it
+            // presses the button it was aimed at.
             val eye = head()?.position
-            if (eye != null && placer.wasMeantForPanel(eye, position)) {
-                Log.i(TAG, "pinch for the panel landed on $target at $position")
-                placer.bringBack("a pinch meant for it landed on something real")
+            val met = if (eye == null) null else placer.frame()?.crossing(eye, position)
+            if (eye != null && met != null && (position - eye).length < met.distance - 0.01f) {
+                val button = parts.buttonAt(met.u, met.v, PanelButtons.ALL)
+                Log.i(TAG, "pinch for the panel landed on $target at $position, aimed at ${button ?: "no button"}")
+                if (button != null) press(button, true)
                 return
             }
             if (world.canEdit) {
@@ -364,29 +385,35 @@ private fun viewpoint(tracker: HMDTrackingProvider, world: ToppleWorld): Viewpoi
 private fun spotInView(view: Viewpoint?, world: ToppleWorld, placer: PanelPlacer): Vec3? {
     if (view == null) return null
     val eye = view.position
+    val panel = placer.frame()
     for ((right, up) in listOf(0f to 0f, 0f to -0.2f, 0.25f to -0.2f, -0.25f to -0.2f, 0f to -0.4f, 0.25f to 0f, -0.25f to 0f)) {
         val through = eye + view.forward + view.right * right + view.up * up
         val spot = world.surfaceSeenThrough(eye, through)?.point ?: continue
-        val panelDistance = placer.frame.crossingDistance(eye, spot, margin = 0.3f)
-        if (panelDistance == null || panelDistance > (spot - eye).length) return spot
+        val met = panel?.crossing(eye, spot, margin = 0.3f)
+        if (met == null || met.distance > (spot - eye).length) return spot
     }
     return null
 }
 
 /**
- * Debug: logs where to aim an emulator tap to pinch each button, as `aim <name> <x> <y>`. The
- * title is listed too: a part of the panel that is safe to pinch.
+ * Debug: logs where to aim an emulator tap to pinch each part of the panel, as `aim <name> <x>
+ * <y>`. With [mark] it also puts a dot in the room on each part, to check by eye that the panel
+ * is where the arithmetic says it is.
  */
-private fun logAims(view: Viewpoint?, placer: PanelPlacer, layout: PanelLayout) {
-    if (view == null || layout.size.width == 0) {
+private fun logAims(view: Viewpoint?, placer: PanelPlacer, parts: PanelParts, mark: Boolean, world: ToppleWorld) {
+    val frame = placer.frame()
+    if (view == null || frame == null || parts.width == 0f) {
         Log.w(TAG, "aims: head position or panel layout unknown")
         return
     }
-    val frame = placer.frame
-    for ((name, at) in layout.parts) {
-        val aim = EmulatorTaps.toward(layout.inRoom(frame, at), view)
+    for (name in parts.names) {
+        val (u, v) = parts.middleOf(name) ?: continue
+        val point = frame.pointAt(u, v)
+        val aim = EmulatorTaps.toward(point, view)
         Log.i(TAG, if (aim == null) "aim $name behind" else "aim $name ${aim.first} ${aim.second}")
+        if (mark) world.previewPoint(point)
     }
+    if (mark) for ((u, v) in listOf(-1f to -1f, 1f to -1f, -1f to 1f, 1f to 1f)) world.previewPoint(frame.pointAt(u, v))
 }
 
 private fun statusLine(world: ToppleWorld, roomAllowed: Boolean, placingBell: Boolean): String {

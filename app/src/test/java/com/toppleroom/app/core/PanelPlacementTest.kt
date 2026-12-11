@@ -10,9 +10,11 @@ import org.junit.Test
 
 class PanelPlacementTest {
     private val tolerance = 1e-3f
-    private val size = PanelSize(0.448f, 0.194f)
+    private val size = PanelSize(0.5f, 0.14f)
+    private val farthest = PanelPlacement.DISTANCES.first()
+    private val nearest = PanelPlacement.DISTANCES.last()
 
-    /** A player standing at the origin with eyes 1.6 m up, looking along -Z, [pitchDegrees] above the horizon. */
+    /** A player with eyes 1.6 m up, looking along -Z, [pitchDegrees] above the horizon. */
     private fun player(pitchDegrees: Float = 0f, at: Vec3 = Vec3(0f, 1.6f, 0f)): Viewpoint {
         val pitch = Math.toRadians(pitchDegrees.toDouble())
         val c = kotlin.math.cos(pitch).toFloat()
@@ -38,235 +40,136 @@ class PanelPlacementTest {
             .minOrNull()
     }
 
-    /** A wall standing [metres] to the player's left, running front to back. */
-    private fun wallOnTheLeft(metres: Float) = Vec3(-metres, 0f, 0f) to Vec3(1f, 0f, 0f)
-
     /** A wall standing [metres] in front of the player. */
     private fun wallAhead(metres: Float) = Vec3(0f, 0f, -metres) to Vec3(0f, 0f, 1f)
 
-    private fun distanceTo(view: Viewpoint, frame: PanelFrame) = (frame.centre - view.position).length
-
     @Test
-    fun inAnOpenRoomThePanelFloatsAMetreAwayDownAndToTheLeft() {
-        val view = player()
+    fun thePanelSitsAtTheTopOfTheViewInTheMiddle() {
+        for (pitch in listOf(-70f, -30f, 0f, 25f)) {
+            val view = player(pitch)
 
-        val frame = PanelPlacement.choose(view, size, emptyRoom)
+            val seen = view.sees(PanelPlacement.frameAt(view, farthest, size).centre)
 
-        assertEquals(PanelPlacement.PREFERRED_DISTANCE, distanceTo(view, frame), tolerance)
-        assertTrue("panel is at x=${frame.centre.x}, expected left of the player", frame.centre.x < -0.2f)
-        assertTrue("panel is at y=${frame.centre.y}, expected below eye level", frame.centre.y < view.position.y - 0.1f)
-        assertTrue("panel is at z=${frame.centre.z}, expected in front", frame.centre.z < -0.5f)
-        assertTrue(PanelPlacement.isInView(view, frame))
+            assertNotNull(seen)
+            assertEquals("looking $pitch degrees up", 0f, seen!!.right, tolerance)
+            assertEquals("looking $pitch degrees up", PanelPlacement.ABOVE_CENTRE, seen.up, tolerance)
+        }
     }
 
     @Test
-    fun thePanelFacesThePlayer() {
-        val view = player()
+    fun thePanelFacesTheEyesSquarely() {
+        val view = player(pitchDegrees = -30f)
 
-        val frame = PanelPlacement.choose(view, size, emptyRoom)
+        val frame = PanelPlacement.frameAt(view, farthest, size)
 
-        val toPlayer = (view.position - frame.centre).let { Vec3(it.x, 0f, it.z) }.normalized()
-        assertEquals(1f, frame.facing.dot(toPlayer), tolerance)
+        val toEyes = (view.position - frame.centre).normalized()
+        assertEquals(1f, frame.facing.dot(toEyes), tolerance)
+        assertEquals(0f, frame.across.dot(frame.upward), tolerance)
     }
 
     @Test
-    fun thePanelLooksTheSameSizeAtAnyDistance() {
-        val near = PanelPlacement.frameAt(Vec3.ZERO, Vec3(0f, 0f, -1f), 0.4f, size)
-        val far = PanelPlacement.frameAt(Vec3.ZERO, Vec3(0f, 0f, -1f), 1.0f, size)
+    fun thePanelLooksTheSameSizeAtEveryDistance() {
+        val view = player()
 
-        assertEquals(near.width / 0.4f, far.width / 1.0f, tolerance)
-        assertEquals(near.height / 0.4f, far.height / 1.0f, tolerance)
+        for (distance in PanelPlacement.DISTANCES) {
+            val frame = PanelPlacement.frameAt(view, distance, size)
+            assertEquals(PanelPlacement.HALF_WIDTH, frame.width / 2f / distance, tolerance)
+            assertEquals(size.height / size.width, frame.height / frame.width, tolerance)
+        }
     }
 
     @Test
-    fun aWallOnTheLeftSendsThePanelToTheRight() {
-        val view = player()
-        val room = roomWith(wallOnTheLeft(0.25f))
+    fun allOfThePanelFitsTheEmulatorsWindowAndAWideRecording() {
+        val view = player(pitchDegrees = -20f)
+        val sideOfWindow = 0.839f // the emulator shows 40 degrees either side of the centre
+        val topOfRecording = 0.716f // a 16:9 recording shows about 35.6 degrees above it
 
-        val frame = PanelPlacement.choose(view, size, room)
+        val frame = PanelPlacement.frameAt(view, farthest, size)
 
-        assertTrue("panel is at x=${frame.centre.x}, expected right of the player", frame.centre.x > 0.2f)
-        assertTrue(PanelPlacement.isReachable(view, frame, 0f, room))
-        assertEquals(PanelPlacement.PREFERRED_DISTANCE, distanceTo(view, frame), tolerance)
+        for ((u, v) in listOf(-1f to -1f, 1f to -1f, -1f to 1f, 1f to 1f)) {
+            val seen = view.sees(frame.pointAt(u, v))!!
+            assertTrue("corner ($u, $v) is at $seen", abs(seen.right) < sideOfWindow && seen.up < topOfRecording)
+            assertTrue("corner ($u, $v) is at $seen, not in the upper part of the view", seen.up > 0.3f)
+        }
+    }
+
+    @Test
+    fun whereItHangsFromTheHeadMatchesWhereItIsInTheRoom() {
+        // The entity is placed by an offset from the head; pinches are worked out from the frame
+        // in the room. The two must describe the same place.
+        val view = player(pitchDegrees = -40f, at = Vec3(1f, 1.5f, 2f))
+        val offset = PanelPlacement.offsetAt(farthest)
+
+        val hung = view.position + view.right * offset.x + view.up * offset.y - view.forward * offset.z
+
+        val frame = PanelPlacement.frameAt(view, farthest, size)
+        assertEquals(0f, (hung - frame.centre).length, tolerance)
+    }
+
+    @Test
+    fun inAnOpenRoomThePanelFloatsAsFarOutAsItGoes() {
+        assertEquals(farthest, PanelPlacement.distanceFor(player(), size, emptyRoom), tolerance)
     }
 
     @Test
     fun aWallCloseAheadBringsThePanelNearer() {
         val view = player()
-        val room = roomWith(wallAhead(0.8f))
+        val room = roomWith(wallAhead(0.4f))
 
-        val frame = PanelPlacement.choose(view, size, room)
+        val distance = PanelPlacement.distanceFor(view, size, room)
 
-        assertTrue("panel is at z=${frame.centre.z}, expected in front of the wall", frame.centre.z > -0.8f)
-        assertTrue(PanelPlacement.isReachable(view, frame, 0f, room))
-        assertTrue("panel is only ${distanceTo(view, frame)} m away", distanceTo(view, frame) >= PanelPlacement.ROOMY_DISTANCE)
+        assertTrue("panel floats $distance m out with a wall 0.4 m ahead", distance < farthest && distance > nearest)
+        assertTrue(PanelPlacement.isReachable(view, PanelPlacement.frameAt(view, distance, size), 0f, room))
+        assertFalse(PanelPlacement.isReachable(view, PanelPlacement.frameAt(view, farthest, size), 0f, room))
     }
 
     @Test
-    fun aPanelBehindAWallCannotBeReached() {
-        val view = player()
-        val behindTheWall = PanelPlacement.frameAt(view.position, Vec3(0f, 0f, -1f), 1.0f, size)
-
-        assertFalse(PanelPlacement.isReachable(view, behindTheWall, 0f, roomWith(wallAhead(0.5f))))
-        assertTrue(PanelPlacement.isReachable(view, behindTheWall, 0f, roomWith(wallAhead(1.5f))))
+    fun withTheFaceAgainstAWallThePanelComesAsCloseAsItCan() {
+        assertEquals(nearest, PanelPlacement.distanceFor(player(), size, roomWith(wallAhead(0.1f))), tolerance)
     }
 
     @Test
     fun somethingCoveringOnlyACornerOfThePanelStillBlocksIt() {
         val view = player()
-        val frame = PanelPlacement.frameAt(view.position, Vec3(0f, 0f, -1f), 1.0f, size)
+        val frame = PanelPlacement.frameAt(view, farthest, size)
         // A shelf whose edge reaches just past the panel's left edge, half way to the panel.
+        val halfWay = frame.centre.z / 2f
         val shelf = RoomSight { from, to ->
             val span = to - from
-            val t = (-0.5f - from.z) / span.z
+            val t = (halfWay - from.z) / span.z
             val crossing = from + span * t
-            if (t in 0f..1f && crossing.x < -0.07f) t * span.length else null
+            if (t in 0f..1f && crossing.x < -frame.width / 4f + 0.01f) t * span.length else null
         }
 
         assertFalse(PanelPlacement.isReachable(view, frame, 0f, shelf))
-    }
-
-    @Test
-    fun howMuchOfThePanelIsHidden() {
-        val view = player()
-        val frame = PanelPlacement.frameAt(view.position, Vec3(0f, 0f, -1f), 1.0f, size)
-        // Covers everything left of the player's nose, half way to the panel.
-        val halfWall = RoomSight { from, to ->
-            val span = to - from
-            val t = (-0.5f - from.z) / span.z
-            if (t in 0f..1f && (from + span * t).x < 0f) t * span.length else null
-        }
-
-        assertEquals(0f, PanelPlacement.hiddenShare(view, frame, emptyRoom), tolerance)
-        assertEquals(1f, PanelPlacement.hiddenShare(view, frame, roomWith(wallAhead(0.5f))), tolerance)
-        val half = PanelPlacement.hiddenShare(view, frame, halfWall)
-        assertTrue("half a wall hides $half of the panel", half > 0.3f && half < 0.7f)
+        val hidden = PanelPlacement.hiddenShare(view, frame, shelf)
+        assertTrue("$hidden of the panel is hidden", hidden > 0f && hidden < 0.5f)
     }
 
     @Test
     fun aWallRightBehindThePanelIsTooTightButOneFartherBackIsFine() {
         val view = player()
-        val frame = PanelPlacement.frameAt(view.position, Vec3(0f, 0f, -1f), 0.7f, size)
+        val frame = PanelPlacement.frameAt(view, farthest, size)
+        // The panel leans to face the eyes, so its bottom edge is the part farthest from the player.
+        val behind = -frame.pointAt(0f, -1.2f).z
 
-        assertFalse(PanelPlacement.isReachable(view, frame, PanelPlacement.CLEARANCE, roomWith(wallAhead(0.72f))))
-        assertTrue(PanelPlacement.isReachable(view, frame, PanelPlacement.CLEARANCE, roomWith(wallAhead(0.85f))))
+        assertFalse(PanelPlacement.isReachable(view, frame, PanelPlacement.CLEARANCE, roomWith(wallAhead(behind + 0.01f))))
+        assertTrue(PanelPlacement.isReachable(view, frame, PanelPlacement.CLEARANCE, roomWith(wallAhead(behind + 0.1f))))
     }
 
     @Test
-    fun boxedInOnAllSidesThePanelComesCloseInFront() {
+    fun howMuchOfThePanelIsHidden() {
         val view = player()
-        val closet =
-            RoomSight { from, to -> if ((to - from).length > 0.3f) 0.3f else null }
+        val frame = PanelPlacement.frameAt(view, farthest, size)
 
-        val frame = PanelPlacement.choose(view, size, closet)
-
-        assertEquals(PanelPlacement.NEAREST_DISTANCE, distanceTo(view, frame), tolerance)
-        assertTrue(frame.centre.z < 0f)
-    }
-
-    @Test
-    fun whenEveryPlaceIsPartlyHiddenTheLeastHiddenIsTaken() {
-        val view = player()
-        // Leaves at arm's length everywhere except through a gap well to the player's right.
-        // No place for the panel fits inside the gap, but those on the right show through it in part.
-        val foliage = RoomSight { from, to ->
-            val span = to - from
-            val throughTheGap = span.x / span.length > 0.38f
-            if (!throughTheGap && span.length > 0.3f) 0.3f else null
-        }
-
-        val frame = PanelPlacement.choose(view, size, foliage)
-
-        assertEquals(PanelPlacement.NEAREST_DISTANCE, distanceTo(view, frame), tolerance)
-        assertTrue("panel is at x=${frame.centre.x}, expected toward the gap on the right", frame.centre.x > 0f)
-        val hidden = PanelPlacement.hiddenShare(view, frame, foliage)
-        assertTrue("$hidden of the panel is hidden", hidden > 0f && hidden < 1f)
-    }
-
-    @Test
-    fun whenNoPlaceIsRoomyTheRoomiestIsTaken() {
-        val view = player()
-        // Clear to 0.55 m on the left of the player, to 0.45 m everywhere else.
-        val nook = RoomSight { from, to ->
-            val reach = if (to.x < from.x - 0.1f) 0.55f else 0.45f
-            if ((to - from).length > reach) reach else null
-        }
-
-        val frame = PanelPlacement.choose(view, size, nook)
-
-        assertTrue("panel is at x=${frame.centre.x}, expected on the roomier left", frame.centre.x < 0f)
-        assertTrue(PanelPlacement.isReachable(view, frame, 0f, nook))
-    }
-
-    @Test
-    fun lookingDownAtTheFloorKeepsThePanelInView() {
-        val view = player(pitchDegrees = -55f)
-
-        val frame = PanelPlacement.choose(view, size, emptyRoom)
-
-        assertTrue(PanelPlacement.isInView(view, frame))
-        val seen = view.sees(frame.centre)
-        assertNotNull(seen)
-        assertTrue("panel is ${seen!!.up} above the centre of view", seen.up > 0f && seen.up < 0.5f)
-    }
-
-    @Test
-    fun lookingSteeplyDownThePanelIsNotSentUpOutOfView() {
-        val view = player(pitchDegrees = -73f)
-        // Something low and wide in front, like a table: the usual places are taken. The higher
-        // ones are free, but they are above what the player can see while looking down.
-        val table = RoomSight { from, to ->
-            val span = to - from
-            val pitch = Math.toDegrees(kotlin.math.asin((span.y / span.length).toDouble()))
-            if (pitch < -35.0 && span.length > 0.3f) 0.3f else null
-        }
-
-        val frame = PanelPlacement.choose(view, size, table)
-
-        assertTrue("the panel went where the player cannot see it", PanelPlacement.isInView(view, frame))
-    }
-
-    @Test
-    fun lookingStraightDownStillPutsThePanelInFrontOfTheBody() {
-        // Looking at one's feet: forward is down, the top of the head points along -Z.
-        val view = Viewpoint(Vec3(0f, 1.6f, 0f), forward = Vec3(0f, -1f, 0f), right = Vec3(1f, 0f, 0f), up = Vec3(0f, 0f, -1f))
-
-        val frame = PanelPlacement.choose(view, size, emptyRoom)
-
-        assertTrue("panel is at z=${frame.centre.z}, expected in front of the body", frame.centre.z < -0.3f)
-        assertTrue(frame.centre.y < view.position.y)
-    }
-
-    @Test
-    fun thePanelIsLostOnceThePlayerTurnsAwayOrWalksOff() {
-        val start = player()
-        val frame = PanelPlacement.choose(start, size, emptyRoom)
-
-        val turnedAway = Viewpoint(start.position, forward = Vec3(1f, 0f, 0f), right = Vec3(0f, 0f, 1f), up = Vec3.UP)
-        val walkedOff = player(at = Vec3(0f, 1.6f, 2.5f))
-        val glanceAside = Viewpoint(start.position, forward = Vec3(0.26f, 0f, -0.966f), right = Vec3(0.966f, 0f, 0.26f), up = Vec3.UP)
-
-        assertTrue(PanelPlacement.isInView(start, frame))
-        assertFalse(PanelPlacement.isInView(turnedAway, frame))
-        assertFalse(PanelPlacement.isInView(walkedOff, frame))
-        assertTrue("a 15 degree glance aside should not lose the panel", PanelPlacement.isInView(glanceAside, frame))
-    }
-
-    @Test
-    fun everyDirectionOnOfferIsInFrontAndAUnitLong() {
-        for (pitch in listOf(-80f, -45f, -20f, 0f, 30f)) {
-            val view = player(pitch)
-            for (direction in PanelPlacement.directions(view)) {
-                assertEquals(1f, direction.length, tolerance)
-                assertTrue("direction $direction points behind the player", direction.z < 0f)
-            }
-        }
+        assertEquals(0f, PanelPlacement.hiddenShare(view, frame, emptyRoom), tolerance)
+        assertEquals(1f, PanelPlacement.hiddenShare(view, frame, roomWith(wallAhead(0.2f))), tolerance)
     }
 }
 
 class PanelFrameTest {
     private val tolerance = 1e-4f
-    private val frame = PanelFrame(Vec3(1f, 1.5f, -2f), yawDegrees = 0f, width = 0.4f, height = 0.2f)
+    private val frame = PanelFrame.upright(Vec3(1f, 1.5f, -2f), yawDegrees = 0f, width = 0.4f, height = 0.2f)
 
     private fun assertClose(expected: Vec3, actual: Vec3) {
         assertEquals("x of $actual", expected.x, actual.x, tolerance)
@@ -276,6 +179,7 @@ class PanelFrameTest {
 
     @Test
     fun cornersOfAPanelFacingThePlayer() {
+        assertClose(Vec3(0f, 0f, 1f), frame.facing)
         assertClose(Vec3(0.8f, 1.4f, -2f), frame.pointAt(-1f, -1f))
         assertClose(Vec3(1.2f, 1.6f, -2f), frame.pointAt(1f, 1f))
         assertClose(frame.centre, frame.pointAt(0f, 0f))
@@ -283,7 +187,7 @@ class PanelFrameTest {
 
     @Test
     fun aPanelTurnedAQuarterRunsFrontToBack() {
-        val turned = frame.copy(yawDegrees = 90f)
+        val turned = PanelFrame.upright(frame.centre, yawDegrees = 90f, width = 0.4f, height = 0.2f)
 
         assertClose(Vec3(1f, 0f, 0f), turned.facing)
         // Read from its front (from +X), its left edge is nearer to +Z.
@@ -292,31 +196,115 @@ class PanelFrameTest {
     }
 
     @Test
-    fun aLineOfSightThroughThePanelCrossesItAtTheRightDistance() {
+    fun aLineOfSightThroughThePanelSaysWhereItMeetsIt() {
         val eye = Vec3(1f, 1.5f, 0f)
 
-        assertEquals(2f, frame.crossingDistance(eye, frame.centre)!!, tolerance)
-        assertNotNull(frame.crossingDistance(eye, frame.pointAt(0.9f, -0.9f)))
-        // Passing through a point half way there gives the same answer: where the line would
-        // have met the panel had nothing stopped it.
-        assertEquals(2f, frame.crossingDistance(eye, Vec3.lerp(eye, frame.centre, 0.5f))!!, tolerance)
+        val middle = frame.crossing(eye, frame.centre)!!
+        assertEquals(2f, middle.distance, tolerance)
+        assertEquals(0f, middle.u, tolerance)
+        assertEquals(0f, middle.v, tolerance)
+
+        val corner = frame.crossing(eye, frame.pointAt(0.9f, -0.8f))!!
+        assertEquals(0.9f, corner.u, tolerance)
+        assertEquals(-0.8f, corner.v, tolerance)
+    }
+
+    @Test
+    fun aPointHalfWayThereGivesTheSameAnswer() {
+        // The pinch stopped on something in front; the line is followed on to the panel.
+        val eye = Vec3(1f, 1.5f, 0f)
+        val halfWay = Vec3.lerp(eye, frame.pointAt(-0.5f, 0.5f), 0.5f)
+
+        val met = frame.crossing(eye, halfWay)!!
+
+        assertEquals(-0.5f, met.u, tolerance)
+        assertEquals(0.5f, met.v, tolerance)
+        assertTrue(met.distance > (halfWay - eye).length)
     }
 
     @Test
     fun aLineOfSightBesideOrAwayFromThePanelMissesIt() {
         val eye = Vec3(1f, 1.5f, 0f)
 
-        assertNull(frame.crossingDistance(eye, frame.pointAt(1.6f, 0f)))
-        assertNull(frame.crossingDistance(eye, frame.pointAt(0f, 2f)))
-        assertNull("the panel is behind this line of sight", frame.crossingDistance(eye, Vec3(1f, 1.5f, 1f)))
+        assertNull(frame.crossing(eye, frame.pointAt(1.6f, 0f)))
+        assertNull(frame.crossing(eye, frame.pointAt(0f, 2f)))
+        assertNull("the panel is behind this line of sight", frame.crossing(eye, Vec3(1f, 1.5f, 1f)))
     }
 
     @Test
     fun aLineJustPastTheEdgeCountsOnlyWithinTheMargin() {
         val eye = Vec3(1f, 1.5f, 0f)
 
-        assertNotNull(frame.crossingDistance(eye, frame.pointAt(1.05f, 0f), margin = 0.1f))
-        assertNull(frame.crossingDistance(eye, frame.pointAt(1.05f, 0f), margin = 0f))
+        assertNotNull(frame.crossing(eye, frame.pointAt(1.05f, 0f), margin = 0.1f))
+        assertNull(frame.crossing(eye, frame.pointAt(1.05f, 0f), margin = 0f))
+    }
+
+    @Test
+    fun aLeaningPanelIsMeasuredAlongItsOwnEdges() {
+        // Leaning back 45 degrees: its top edge is farther from the player and higher.
+        val lean = 0.70710677f
+        val leaning = PanelFrame(Vec3(0f, 1f, -1f), across = Vec3(1f, 0f, 0f), upward = Vec3(0f, lean, -lean), width = 0.4f, height = 0.2f)
+        val eye = Vec3(0f, 2f, 0f)
+
+        val top = leaning.crossing(eye, leaning.pointAt(0f, 1f))!!
+
+        assertEquals(0f, top.u, tolerance)
+        assertEquals(1f, top.v, tolerance)
+        assertClose(Vec3(0f, 1f + 0.1f * lean, -1f - 0.1f * lean), leaning.pointAt(0f, 1f))
+    }
+}
+
+class PanelPartsTest {
+    private val tolerance = 1e-4f
+
+    private fun bar() =
+        PanelParts().apply {
+            resize(1000f, 200f)
+            place("status", 40f, 20f, 960f, 90f)
+            place("Go", 40f, 110f, 160f, 180f)
+            place("Reset", 180f, 110f, 340f, 180f)
+        }
+
+    @Test
+    fun theMiddleOfAPartInPanelCoordinates() {
+        val (u, v) = bar().middleOf("Go")!!
+
+        // x 100 of 1000 is a fifth of the way across; y 145 of 200 is below the middle.
+        assertEquals(-0.8f, u, tolerance)
+        assertEquals(-0.45f, v, tolerance)
+    }
+
+    @Test
+    fun aPinchOnAButtonFindsIt() {
+        val parts = bar()
+        val (u, v) = parts.middleOf("Reset")!!
+
+        assertEquals("Reset", parts.buttonAt(u, v, setOf("Go", "Reset")))
+    }
+
+    @Test
+    fun aPinchJustOutsideAButtonStillCountsAndTheNearerButtonWins() {
+        val parts = bar()
+        // x 168: 8 pixels right of Go, 12 left of Reset.
+        val u = 168f / 1000f * 2f - 1f
+        val v = 1f - 145f / 200f * 2f
+
+        assertEquals("Go", parts.buttonAt(u, v, setOf("Go", "Reset")))
+    }
+
+    @Test
+    fun aPinchOnTheTextOrOnNothingFindsNoButton() {
+        val parts = bar()
+        val (u, v) = parts.middleOf("status")!!
+
+        assertNull(parts.buttonAt(u, v, setOf("Go", "Reset")))
+        assertNull(parts.buttonAt(0.9f, -0.45f, setOf("Go", "Reset")))
+    }
+
+    @Test
+    fun nothingIsFoundBeforeThePanelIsLaidOut() {
+        assertNull(PanelParts().buttonAt(0f, 0f, setOf("Go")))
+        assertNull(PanelParts().middleOf("Go"))
     }
 }
 
