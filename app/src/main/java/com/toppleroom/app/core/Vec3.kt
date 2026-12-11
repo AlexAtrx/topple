@@ -30,6 +30,8 @@ data class Vec3(val x: Float, val y: Float, val z: Float) {
         return if (l < 1e-6f) ZERO else this * (1f / l)
     }
 
+    fun dot(other: Vec3) = x * other.x + y * other.y + z * other.z
+
     fun cross(other: Vec3) =
         Vec3(y * other.z - z * other.y, z * other.x - x * other.z, x * other.y - y * other.x)
 

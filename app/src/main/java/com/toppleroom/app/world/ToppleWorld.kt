@@ -93,6 +93,9 @@ class ToppleWorld {
     private val preview = ArrayList<Entity>()
     private var updates: Cancellable? = null
 
+    /** Called every frame with the seconds since the last one, for things that follow the player. */
+    var onFrame: ((Float) -> Unit)? = null
+
     var phase: RunPhase = RunPhase.EMPTY
         private set
 
@@ -132,9 +135,12 @@ class ToppleWorld {
         root.addChild(markersRoot)
     }
 
-    /** Call once [root] is in a scene. Starts room scanning and the per-frame bookkeeping. */
-    fun attach() {
-        room.start()
+    /**
+     * Call once [root] is in a scene, and again whenever [scanRoom] may have changed. Starts the
+     * per-frame bookkeeping, and room scanning once the player has allowed it.
+     */
+    fun attach(scanRoom: Boolean) {
+        if (scanRoom) room.start()
         if (updates == null) {
             updates = root.scene?.subscribe(SceneEvents.Update::class.java) { tick(it.deltaTime) }
         }
@@ -238,6 +244,29 @@ class ToppleWorld {
         return SurfaceHit(hit.position.toVec3(), hit.normal.toVec3())
     }
 
+    /**
+     * How far from [from] the line of sight toward [to] first meets something real, or null when
+     * nothing real lies between the two points.
+     */
+    fun roomDistance(from: Vec3, to: Vec3): Float? {
+        val scene = root.scene ?: return null
+        val span = to - from
+        val direction = span.normalized()
+        if (direction == Vec3.ZERO) return null
+        return scene
+            .rayCast(
+                from.toVector3(),
+                direction.toVector3(),
+                span.length,
+                CollisionCastHitMode.NEAREST,
+                Layers.ROOM,
+                root,
+            )
+            .results
+            .firstOrNull()
+            ?.distance
+    }
+
     /** Shows a dot where the curve being drawn has reached, so the player sees the line grow. */
     fun previewPoint(at: Vec3) {
         val mesh = MeshResource.createCylinder(MARKER_HEIGHT, PREVIEW_RADIUS)
@@ -275,17 +304,30 @@ class ToppleWorld {
         return dominoes.size
     }
 
-    /** Takes back the most recent spot. */
+    /**
+     * Takes back the most recent spot or curve. During or after a run this also stands the rest
+     * of the line back up, as Reset would.
+     */
     fun undo(): Boolean {
-        if (!isBuilding || !plan.undo()) return false
+        if (!plan.undo()) return false
+        standAgainAfterARun()
         rebuild()
         return true
     }
 
-    /** Removes everything the player has built. */
+    /** Removes everything the player has built, whatever the run is doing. */
     fun clear() {
         plan.clear()
+        standAgainAfterARun()
         rebuild()
+    }
+
+    /**
+     * Once a run has started, the pieces are no longer where they were stood up, so none of them
+     * can be kept as they are when the line changes.
+     */
+    private fun standAgainAfterARun() {
+        if (!isBuilding) clearPieces()
     }
 
     /** Puts every piece back where it was built. */
@@ -368,6 +410,7 @@ class ToppleWorld {
     }
 
     private fun tick(deltaSeconds: Float) {
+        onFrame?.invoke(deltaSeconds)
         if (phase != RunPhase.RUNNING) return
         runSeconds += deltaSeconds
         secondsSinceProgress += deltaSeconds

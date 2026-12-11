@@ -4,13 +4,6 @@ import android.content.pm.PackageManager
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -19,27 +12,29 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.pico.spatial.core.container.SpatialViewContent
-import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.ecs.ViewCoordinateSpace
-import com.pico.spatial.core.math.EulerAngles
+import com.pico.spatial.core.math.Quat
 import com.pico.spatial.core.math.Vector3
 import com.pico.spatial.tracking.hmd.HMDTrackingProvider
-import com.pico.spatial.ui.design.Button
-import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.content.SpatialView
 import com.pico.spatial.ui.foundation.gesture.SpatialPointerInfo
 import com.pico.spatial.ui.foundation.gesture.TargetEntity
 import com.pico.spatial.ui.foundation.gesture.detectSpatialPointerEvent
+import com.pico.spatial.ui.platform.LengthUnit
+import com.pico.spatial.ui.platform.LocalPhysicalLengthConverter
+import com.toppleroom.app.core.PanelSize
+import com.toppleroom.app.core.RoomSight
 import com.toppleroom.app.core.RunPlan
 import com.toppleroom.app.core.Vec3
+import com.toppleroom.app.core.Viewpoint
 import com.toppleroom.app.debug.DebugCommands
+import com.toppleroom.app.debug.EmulatorTaps
 import com.toppleroom.app.debug.FlatAreaFinder
 import com.toppleroom.app.world.RoomColliders
 import com.toppleroom.app.world.RunPhase
@@ -63,6 +58,15 @@ fun ToppleStage() {
     val contentHolder = remember { arrayOfNulls<SpatialViewContent>(1) }
     val headTracker = remember { HMDTrackingProvider() }
     val drawing = remember { DrawingGesture() }
+    // Debug: while set, pinches on the room are ignored, so a scripted test can move the
+    // emulator's gaze without drawing anything.
+    val ignoreRoomPinches = remember { booleanArrayOf(false) }
+    val panelLayout = remember { PanelLayout() }
+    val placer = remember {
+        PanelPlacer({ viewpoint(headTracker, world) }, RoomSight { from, to -> world.roomDistance(from, to) })
+    }
+    val lengths = LocalPhysicalLengthConverter.current
+    val metresPerPixel = lengths.dpToLength(1.dp, LengthUnit.Meters) / LocalDensity.current.density
     var phase by remember { mutableStateOf(RunPhase.EMPTY) }
     var canUndo by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Looking at your room") }
@@ -79,6 +83,7 @@ fun ToppleStage() {
 
     DisposableEffect(Unit) {
         runCatching { headTracker.start() }.onFailure { Log.w(TAG, "head tracking unavailable", it) }
+        world.onFrame = placer::onFrame
         val unregister =
             DebugCommands.register(context) { command, argument ->
                 when (command) {
@@ -93,7 +98,23 @@ fun ToppleStage() {
                         parsePoint(argument)?.let {
                             Log.i(TAG, "probe from $it: ${world.surfaceBelow(it.x, it.z, it.y)}")
                         }
-                    "head" -> Log.i(TAG, "head at ${headPosition(headTracker, world)}")
+                    "head" -> Log.i(TAG, "head ${viewpoint(headTracker, world)}")
+                    // "x,y,z" holds the panel there; with no argument it goes back to looking after itself.
+                    "panel" ->
+                        parsePoint(argument)?.let { placer.put(it, hold = true) }
+                            ?: placer.bringBack("asked to by a debug command")
+                    // Puts the panel behind the nearest wall or piece of furniture, where pinches
+                    // cannot reach it. "loose" leaves it free to come back out by itself.
+                    "hide" -> if (!placer.hide(hold = argument != "loose")) Log.w(TAG, "nothing to hide the panel behind")
+                    "sight" -> Log.i(TAG, "sight: ${placer.describe()}")
+                    "deaf" -> ignoreRoomPinches[0] = argument == "on"
+                    "aims" -> logAims(viewpoint(headTracker, world), placer, panelLayout)
+                    // "x,y,z": where to aim an emulator tap so that the pinch lands on that point of the room
+                    "aim" ->
+                        parsePoint(argument)?.let { point ->
+                            val aim = viewpoint(headTracker, world)?.let { EmulatorTaps.toward(point, it) }
+                            Log.i(TAG, if (aim == null) "aim point behind" else "aim point ${aim.first} ${aim.second}")
+                        }
                     "state" -> Log.i(TAG, "state ${world.phase}: ${world.describeDisturbed()}")
                     "flat" -> Log.i(TAG, "flat ${FlatAreaFinder.largestSquare(world)}")
                     "fit" ->
@@ -106,6 +127,7 @@ fun ToppleStage() {
                 }
             }
         onDispose {
+            world.onFrame = null
             unregister()
             runCatching { headTracker.stop() }
             world.dispose()
@@ -130,7 +152,8 @@ fun ToppleStage() {
                 Log.i(TAG, "room ready: ${world.room.chunkCount} chunks")
             }
             phase = world.phase
-            canUndo = world.isBuilding && world.undoCount > 0
+            // Undo and Clear work in every phase: after a run they also stand the line back up.
+            canUndo = world.undoCount > 0
             status = statusLine(world, roomAllowed)
         }
     }
@@ -141,30 +164,24 @@ fun ToppleStage() {
                 detectSpatialPointerEvent(context, TargetEntity.any()) { events ->
                     val content = contentHolder[0]
                     val event = events.firstOrNull()
-                    if (content != null && event != null) {
-                        onPointer(event, content, world, drawing) { headPosition(headTracker, world) }
+                    if (content != null && event != null && !ignoreRoomPinches[0]) {
+                        onPointer(event, content, world, drawing, placer) { viewpoint(headTracker, world) }
                     }
                     false
                 }
             },
         initial = { content, attachments ->
             contentHolder[0] = content
-            attachments.entity(PANEL_ID)?.apply {
-                components.set(
-                    TransformComponent(
-                        Vector3(-0.95f, 1.35f, -1.25f),
-                        EulerAngles(0f, 28f, 0f),
-                        Vector3(1.1f, 1.1f, 1.1f),
-                    )
-                )
-                content.addEntity(this)
+            attachments.entity(PANEL_ID)?.let { panel ->
+                placer.show(panel)
+                content.addEntity(panel)
             }
             content.addEntity(world.root)
-            if (roomAllowed) world.attach()
+            world.attach(roomAllowed)
         },
         update = { content, _ ->
             contentHolder[0] = content
-            if (roomAllowed) world.attach()
+            world.attach(roomAllowed)
         },
         attachments = {
             AttachmentPanel(PANEL_ID) {
@@ -173,6 +190,9 @@ fun ToppleStage() {
                     canGo = phase == RunPhase.READY,
                     canReset = phase == RunPhase.RUNNING || phase == RunPhase.SETTLED,
                     canUndo = canUndo,
+                    layout = panelLayout,
+                    onSized = { placer.size = PanelSize(it.width * metresPerPixel, it.height * metresPerPixel) },
+                    onPinch = { held -> placer.pinch(held) },
                     onGo = { world.go() },
                     onReset = { world.reset() },
                     onUndo = { world.undo() },
@@ -237,7 +257,8 @@ private fun onPointer(
     content: SpatialViewContent,
     world: ToppleWorld,
     drawing: DrawingGesture,
-    head: () -> Vec3?,
+    placer: PanelPlacer,
+    head: () -> Viewpoint?,
 ) {
     // The position arrives in view pixels; the room and the pieces live in metres in the stage's space.
     val raw = event.position3D
@@ -253,23 +274,30 @@ private fun onPointer(
         event.isDownEvent() -> {
             drawing.end()
             world.clearPreview()
-            val onRoom = event.targetedEntity?.getName().orEmpty().startsWith(RoomColliders.NAME_PREFIX)
-            if (onRoom && world.isBuilding) {
+            placer.pinch(true)
+            val target = event.targetedEntity?.getName().orEmpty()
+            if (!target.startsWith(RoomColliders.NAME_PREFIX)) return
+            // A pinch lands on the first thing in its way. One that was on its way to the panel
+            // and met a wall or a leaf first is not a request for a domino on that wall: bring
+            // the panel out from behind it instead.
+            val eye = head()?.position
+            if (eye != null && placer.wasMeantForPanel(eye, position)) {
+                Log.i(TAG, "pinch for the panel landed on $target at $position")
+                placer.bringBack("a pinch meant for it landed on something real")
+                return
+            }
+            if (world.isBuilding) {
                 // At the moment of the pinch the position is the point on the surface being looked at.
                 val surface = world.surfaceBelow(position.x, position.z, position.y + RunPlan.DROP_CLEARANCE)
                 if (surface != null) drawing.begin(surface.point)
             }
         }
         event.isUpEvent() -> {
+            placer.pinch(false)
             val start = drawing.start
             if (start != null) {
                 if (drawing.isCurve) {
-                    val pts = drawing.points
-                    Log.i(
-                        TAG,
-                        "drew a curve of ${pts.size} points (${event.kind}) from ${pts.first()} " +
-                            "via ${pts[pts.size / 2]} to ${pts.last()}; eye ${head()}",
-                    )
+                    Log.i(TAG, "drew a curve of ${drawing.points.size} points (${event.kind})")
                     world.addStroke(drawing.points.toList())
                 } else {
                     Log.i(TAG, "pinch on room at $start (${event.kind})")
@@ -283,7 +311,7 @@ private fun onPointer(
             // While the pinch is held, the position is a point carried through the air by the
             // hand. The line follows the spot on the furniture that this point covers from where
             // the player is looking. Without a head position, fall back to the spot straight below.
-            val eye = head()
+            val eye = head()?.position
             val surface =
                 if (eye != null) world.surfaceSeenThrough(eye, position)
                 else world.surfaceBelow(position.x, position.z, position.y + RunPlan.DROP_CLEARANCE)
@@ -292,11 +320,38 @@ private fun onPointer(
     }
 }
 
-/** Where the player's head is, in the stage's space, or null when head tracking has no data. */
-private fun headPosition(tracker: HMDTrackingProvider, world: ToppleWorld): Vec3? =
-    runCatching { tracker.latestData?.hmdPose?.position }
-        .getOrNull()
-        ?.let { world.root.convertPositionFrom(it, null).toVec3() }
+/**
+ * Where the player's head is and which way it faces, in the stage's space, or null when head
+ * tracking has no usable data.
+ */
+private fun viewpoint(tracker: HMDTrackingProvider, world: ToppleWorld): Viewpoint? {
+    val pose = runCatching { tracker.latestData?.hmdPose }.getOrNull() ?: return null
+    if (!pose.rotation.isFinite() || abs(pose.rotation.length() - 1f) > 0.01f) return null
+    // Until the first real reading arrives the tracker reports a head lying on the floor at the
+    // origin, looking level. Placing the panel by that would put it under the floor.
+    if (pose.position == Vector3.ZERO && pose.rotation == Quat.identity()) return null
+    val position = world.root.convertPositionFrom(pose.position, null).toVec3()
+    val rotation = world.root.convertRotationFrom(pose.rotation, null)
+    fun turned(x: Float, y: Float, z: Float) =
+        rotation.rotateVector(Vector3(x, y, z)).toVec3().normalized()
+    return Viewpoint(position, turned(0f, 0f, -1f), turned(1f, 0f, 0f), turned(0f, 1f, 0f))
+}
+
+/**
+ * Debug: logs where to aim an emulator tap to pinch each button, as `aim <name> <x> <y>`. The
+ * title is listed too: a part of the panel that is safe to pinch.
+ */
+private fun logAims(view: Viewpoint?, placer: PanelPlacer, layout: PanelLayout) {
+    if (view == null || layout.size.width == 0) {
+        Log.w(TAG, "aims: head position or panel layout unknown")
+        return
+    }
+    val frame = placer.frame
+    for ((name, at) in layout.parts) {
+        val aim = EmulatorTaps.toward(layout.inRoom(frame, at), view)
+        Log.i(TAG, if (aim == null) "aim $name behind" else "aim $name ${aim.first} ${aim.second}")
+    }
+}
 
 private fun statusLine(world: ToppleWorld, roomAllowed: Boolean): String =
     when {
@@ -320,35 +375,6 @@ private fun statusLine(world: ToppleWorld, roomAllowed: Boolean): String =
                 }
             }
     }
-
-@Composable
-private fun ControlPanel(
-    status: String,
-    canGo: Boolean,
-    canReset: Boolean,
-    canUndo: Boolean,
-    onGo: () -> Unit,
-    onReset: () -> Unit,
-    onUndo: () -> Unit,
-    onClear: () -> Unit,
-) {
-    Column(
-        modifier =
-            Modifier.width(560.dp)
-                .background(Color(0xE6141A2E), RoundedCornerShape(28.dp))
-                .padding(28.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-    ) {
-        Text(text = "Topple", fontSize = 34.sp, color = Color.White)
-        Text(text = status, fontSize = 22.sp, color = Color(0xFFCBD5F5))
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            Button(onClick = onGo, enabled = canGo) { Text("Go", fontSize = 24.sp) }
-            Button(onClick = onReset, enabled = canReset) { Text("Reset", fontSize = 24.sp) }
-            Button(onClick = onUndo, enabled = canUndo) { Text("Undo", fontSize = 24.sp) }
-            Button(onClick = onClear, enabled = canUndo) { Text("Clear", fontSize = 24.sp) }
-        }
-    }
-}
 
 /** Parses "x,y,z" in metres, as sent by the debug `spot` command. */
 private fun parsePoint(text: String?): Vec3? {
