@@ -69,7 +69,7 @@ class RunPlanTest {
     }
 
     @Test
-    fun eachLegUsesItsOwnHeight() {
+    fun dropHeightsComeDownOnlyAfterTheLineHasLeftTheHigherSurface() {
         val plan = RunPlan()
         plan.add(Vec3(0f, 0.72f, 0f)) // table
         plan.add(Vec3(0.5f, 0.72f, 0f)) // still table
@@ -78,11 +78,76 @@ class RunPlanTest {
 
         val drops = plan.dominoDrops(spacing = 0.1f)
 
-        val onLastLeg = drops.filter { it.x > 1.55f }
-        assertTrue(onLastLeg.isNotEmpty())
-        onLastLeg.forEach { assertEquals(RunPlan.DROP_CLEARANCE, it.fromHeight, tolerance) }
-        val onFirstLeg = drops.filter { it.x < 0.45f }
-        onFirstLeg.forEach { assertEquals(0.72f + RunPlan.DROP_CLEARANCE, it.fromHeight, tolerance) }
+        // Everything up to the first floor spot is dropped from above the table.
+        drops.filter { it.x < 1.45f }.forEach {
+            assertEquals(0.72f + RunPlan.DROP_CLEARANCE, it.fromHeight, tolerance)
+        }
+        // On the last leg the drop height eases down to just above the floor, and never rises.
+        val lastLeg = drops.filter { it.x > 1.55f }
+        assertTrue(lastLeg.isNotEmpty())
+        for (i in 1 until lastLeg.size) assertTrue(lastLeg[i].fromHeight <= lastLeg[i - 1].fromHeight + tolerance)
+        assertEquals(RunPlan.DROP_CLEARANCE, drops.last().fromHeight, tolerance)
+    }
+
+    @Test
+    fun aSharpCornerBetweenSpotsIsLaidOutAsABend() {
+        val plan = RunPlan()
+        plan.add(Vec3(0f, 0f, 0f))
+        plan.add(Vec3(1f, 0f, 0f))
+        plan.add(Vec3(1f, 0f, 1f))
+
+        val drops = plan.dominoDrops()
+
+        var worst = 0f
+        for (i in 1 until drops.size) {
+            worst = maxOf(worst, kotlin.math.abs(drops[i].yawDegrees - drops[i - 1].yawDegrees))
+        }
+        assertTrue("neighbouring dominoes differ by $worst degrees", worst < 20f)
+    }
+
+    @Test
+    fun aDrawnCurveIsOneStepToUndo() {
+        val plan = RunPlan()
+        plan.add(Vec3(0f, 0f, 0f))
+        val curve = (1..30).map { Vec3(it * 0.03f, 0f, 0.3f * kotlin.math.sin(it * 0.1f)) }
+
+        assertTrue(plan.addStroke(curve))
+        assertEquals(2, plan.strokeCount)
+        assertTrue(plan.waypoints.size > 2)
+
+        assertTrue(plan.undo())
+        assertEquals(listOf(Vec3(0f, 0f, 0f)), plan.waypoints)
+    }
+
+    @Test
+    fun aCurveStartingAtTheEndOfTheLineContinuesItWithoutAKink() {
+        val plan = RunPlan()
+        plan.add(Vec3(0f, 0f, 0f))
+        plan.add(Vec3(0.5f, 0f, 0f))
+        // Starts 2 cm from the end of the line.
+        val curve = listOf(Vec3(0.52f, 0f, 0.01f), Vec3(0.8f, 0f, 0.2f), Vec3(1f, 0f, 0.5f))
+
+        assertTrue(plan.addStroke(curve))
+
+        assertFalse(plan.waypoints.contains(Vec3(0.52f, 0f, 0.01f)))
+        assertEquals(Vec3(1f, 0f, 0.5f), plan.waypoints.last())
+    }
+
+    @Test
+    fun aCurveCanStartALine() {
+        val plan = RunPlan()
+
+        assertTrue(plan.addStroke(listOf(Vec3(0f, 0f, 0f), Vec3(0.2f, 0f, 0.1f), Vec3(0.4f, 0f, 0.4f))))
+
+        assertTrue(plan.dominoDrops().isNotEmpty())
+    }
+
+    @Test
+    fun aCurveTooShortToMatterIsRejected() {
+        val plan = RunPlan()
+
+        assertFalse(plan.addStroke(listOf(Vec3(0f, 0f, 0f), Vec3(0.01f, 0f, 0f))))
+        assertTrue(plan.isEmpty)
     }
 
     @Test

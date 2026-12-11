@@ -1,40 +1,68 @@
 package com.toppleroom.app.core
 
 /**
- * What the player has drawn so far: the spots they picked on real surfaces, in order.
- * Dominoes are laid along the straight legs between consecutive spots.
+ * What the player has drawn so far, as a list of strokes in the order they were made.
+ *
+ * A stroke is either a single picked spot (a pinch) or a curve drawn by pinching and dragging.
+ * All strokes are joined end to end into one line, corners are rounded, and dominoes are laid
+ * along the result.
  */
 class RunPlan {
-    private val points = ArrayList<Vec3>()
+    private val strokes = ArrayList<List<Vec3>>()
 
+    /** Every point of every stroke, in order. Each one lies on a real surface. */
     val waypoints: List<Vec3>
-        get() = points
+        get() = strokes.flatten()
 
     val isEmpty: Boolean
-        get() = points.isEmpty()
+        get() = strokes.isEmpty()
+
+    /** How many things the player can still undo. */
+    val strokeCount: Int
+        get() = strokes.size
 
     /**
-     * Adds a spot. A spot that almost coincides with the previous one is ignored, because a
-     * double pinch should not create a zero-length leg.
+     * Adds a single spot. A spot that almost coincides with the end of the line is ignored,
+     * because a double pinch should not create a zero-length leg.
      *
      * @return true when the spot was added.
      */
     fun add(point: Vec3): Boolean {
-        val last = points.lastOrNull()
+        val last = waypoints.lastOrNull()
         if (last != null && last.horizontalDistanceTo(point) < MIN_LEG) return false
-        points.add(point)
+        strokes.add(listOf(point))
         return true
     }
 
-    /** Removes the most recent spot. @return true when there was one to remove. */
+    /**
+     * Adds a drawn curve as one undoable step. The curve is thinned first, so the line keeps
+     * its shape without following every tremor of the hand. When the curve starts where the
+     * line currently ends, it simply continues the line.
+     *
+     * @return true when the curve was long enough to keep.
+     */
+    fun addStroke(points: List<Vec3>): Boolean {
+        var shaped = PathShaper.simplify(points)
+        val last = waypoints.lastOrNull()
+        if (last != null && shaped.isNotEmpty() && last.horizontalDistanceTo(shaped.first()) < JOIN_DISTANCE) {
+            shaped = shaped.drop(1)
+        }
+        val start = last ?: shaped.firstOrNull() ?: return false
+        if (PathShaper.length(listOf(start) + shaped) < MIN_LEG) return false
+        if (shaped.isEmpty()) return false
+        strokes.add(shaped)
+        return true
+    }
+
+    /** Removes the most recent spot or curve. @return true when there was one to remove. */
     fun undo(): Boolean {
-        if (points.isEmpty()) return false
-        points.removeAt(points.lastIndex)
+        if (strokes.isEmpty()) return false
+        strokes.removeAt(strokes.lastIndex)
         return true
     }
 
     fun clear() {
-        points.clear()
+        strokes.clear()
     }
 
     /**
@@ -44,21 +72,32 @@ class RunPlan {
      * domino of that leg from just above the higher end keeps the first part on the table and
      * lets the rest land on the floor, instead of burying dominoes under the table.
      */
-    fun dominoDrops(spacing: Float = DominoSpec.SPACING): List<DominoDrop> =
-        DominoPath.layOutWithLegs(points, spacing).map { placed ->
-            val a = points[placed.leg]
-            val b = points[minOf(placed.leg + 1, points.lastIndex)]
+    fun dominoDrops(spacing: Float = DominoSpec.SPACING): List<DominoDrop> {
+        val points = waypoints
+        if (points.size < 2) return emptyList()
+        // Carry the drop height in y, so rounding and resampling blend it along with the shape.
+        val withDropHeights =
+            points.mapIndexed { i, p ->
+                val before = points[maxOf(i - 1, 0)]
+                val after = points[minOf(i + 1, points.lastIndex)]
+                Vec3(p.x, maxOf(before.y, p.y, after.y) + DROP_CLEARANCE, p.z)
+            }
+        return DominoPath.layOut(PathShaper.roundCorners(withDropHeights), spacing).map { pose ->
             DominoDrop(
-                x = placed.pose.base.x,
-                z = placed.pose.base.z,
-                fromHeight = maxOf(a.y, b.y) + DROP_CLEARANCE,
-                yawDegrees = placed.pose.yawDegrees,
+                x = pose.base.x,
+                z = pose.base.z,
+                fromHeight = pose.base.y,
+                yawDegrees = pose.yawDegrees,
             )
         }
+    }
 
     companion object {
         /** Shortest leg worth keeping, in metres. */
         const val MIN_LEG = 0.03f
+
+        /** A curve that starts this close to the end of the line continues it without a kink. */
+        const val JOIN_DISTANCE = 0.08f
 
         /** How far above the higher end of a leg the downward probe starts. */
         const val DROP_CLEARANCE = 0.12f
