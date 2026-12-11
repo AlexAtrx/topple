@@ -3,6 +3,7 @@ package com.toppleroom.app.world
 import android.util.Log
 import com.pico.spatial.core.ecs.CollisionComponent
 import com.pico.spatial.core.ecs.Entity
+import com.pico.spatial.core.ecs.InteractableComponent
 import com.pico.spatial.core.ecs.ModelComponent
 import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.ecs.resource.MeshResource
@@ -10,7 +11,6 @@ import com.pico.spatial.core.ecs.resource.PhysicsMaterialResource
 import com.pico.spatial.core.ecs.resource.PolygonFillMode
 import com.pico.spatial.core.ecs.resource.ShapeResource
 import com.pico.spatial.core.ecs.resource.UnlitMaterial
-import com.pico.spatial.core.ecs.simulation.CollisionFilter
 import com.pico.spatial.core.ecs.simulation.CollisionInfoDetailLevel
 import com.pico.spatial.core.ecs.simulation.CollisionResponseMode
 import com.pico.spatial.core.lifecycle.Cancellable
@@ -66,7 +66,7 @@ class RoomColliders(private val parent: Entity) {
                         existing?.entity?.destroy()
                         val mesh = MeshResource.loadFromMeshAnchor(id)
                         val entity = Entity()
-                        entity.setName("room_$id")
+                        entity.setName("$NAME_PREFIX$id")
                         val position = parent.convertPositionFrom(anchor.transform.position, null)
                         val rotation =
                             parent.convertRotationFrom(anchor.transform.rotation.toQuat(), null)
@@ -83,10 +83,13 @@ class RoomColliders(private val parent: Entity) {
                                 listOf(shape),
                                 surface,
                                 CollisionResponseMode.COLLIDER_FULL,
-                                CollisionFilter.COLLISION_FILTER_DEFAULT,
+                                Layers.ROOM_FILTER,
                                 CollisionInfoDetailLevel.BRIEF,
                             )
                         )
+                        // Interactable, so that pinching a real surface reaches the app as a tap
+                        // carrying the 3D point that was looked at.
+                        entity.components.set(InteractableComponent())
                         if (wireframe) showWireframe(entity, mesh)
                         parent.addChild(entity)
                         chunks[id] = Chunk(entity, vertexCount, triangleCount)
@@ -127,7 +130,10 @@ class RoomColliders(private val parent: Entity) {
         entity.components.set(ModelComponent(mesh, material))
     }
 
-    private companion object {
-        const val TAG = "Topple.Room"
+    companion object {
+        private const val TAG = "Topple.Room"
+
+        /** Every room chunk entity is named with this prefix, so hits can be told apart from pieces. */
+        const val NAME_PREFIX = "room_"
     }
 }
