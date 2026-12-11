@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# scripted runs on a clear patch of floor. each prints the settled line.
+# usage: tools/scenarios.sh [corner|hairpin|zigzag|curve|all]
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+D="$HERE/tools/dev.sh"
+ENV_FILE="${TOPPLE_ENV:-$HERE/../SpaceProgram/env.sh}"
+# shellcheck disable=SC1090
+[ -f "$ENV_FILE" ] && source "$ENV_FILE"
+
+read -r CX CZ SIDE H <<<"$("$D" flat)"
+[ -n "${CX:-}" ] || { echo "no clear floor found" >&2; exit 1; }
+echo "clear floor: centre ($CX, $CZ) side $SIDE m at height $H"
+
+# pt <dx> <dz> -> "x,y,z" relative to the centre of the clear patch, a bit above the floor
+pt() { awk -v cx="$CX" -v cz="$CZ" -v h="$H" -v dx="$1" -v dz="$2" 'BEGIN { printf "%.3f,%.3f,%.3f", cx+dx, h+0.2, cz+dz }'; }
+
+run() { # run <name> ; expects the line to be built already
+  sleep 3
+  echo "  before go: $("$D" state | cut -c1-120)"
+  "$D" dbg go
+  for _ in $(seq 1 40); do
+    sleep 0.5
+    if adb logcat -d -s Topple.World:I | grep -q "settled:"; then break; fi
+  done
+  echo "  $1: $(adb logcat -d -s Topple.World:I | grep -E "go:|settled:" | tail -2 | sed -E 's/.*Topple.World: //' | tr '\n' ' ')"
+}
+
+fresh() { "$D" dbg reset; "$D" dbg clear; sleep 0.5; adb logcat -c; }
+
+spots() { for p in "$@"; do "$D" dbg spot "$p"; sleep 0.4; done; }
+
+corner()  { fresh; spots "$(pt -0.7 -0.6)" "$(pt 0.5 -0.6)" "$(pt 0.5 0.6)"; run corner; }
+hairpin() { fresh; spots "$(pt -0.7 -0.3)" "$(pt 0.6 -0.3)" "$(pt -0.6 0.3)"; run hairpin; }
+zigzag()  { fresh; spots "$(pt -0.8 -0.6)" "$(pt -0.3 0.5)" "$(pt 0.1 -0.5)" "$(pt 0.5 0.5)" "$(pt 0.8 -0.4)"; run zigzag; }
+curve()   {
+  fresh
+  local pts=""
+  for i in $(seq 0 24); do
+    pts="$pts$(awk -v i="$i" 'BEGIN { t=i/24; printf "%.3f %.3f", -0.8+1.6*t, 0.45*sin(6.2832*t) }' | { read -r dx dz; pt "$dx" "$dz"; });"
+  done
+  "$D" dbg curve "${pts%;}"
+  run curve
+}
+
+case "${1:-all}" in
+  corner|hairpin|zigzag|curve) "$1" ;;
+  all) corner; hairpin; zigzag; curve ;;
+  *) sed -n '2,3p' "$0" ;;
+esac
