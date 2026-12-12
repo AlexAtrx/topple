@@ -13,7 +13,10 @@ enum class SurfaceKind(val words: String) {
     SOFA("the sofa"),
     CHAIR("the chair"),
     CABINET("the cabinet"),
-    LEDGE("the ledge");
+    LEDGE("the ledge"),
+
+    /** The board the game brings when the player keeps their room to themselves. */
+    BOARD("the board");
 
     companion object {
         /** The kind for a label as the headset gives it, or null for things nothing can stand on. */
@@ -96,6 +99,10 @@ data class Challenge(
                 else -> "along ${startOn.words}"
             }
 
+    /** True when the run drops off one surface onto another on its way to the bell. */
+    val dropsDown: Boolean
+        get() = startOn != bellOn
+
     /** How long the shortest run that works is, measured along the ground, in metres. */
     val length: Float
         get() = (listOf(start) + via + bell).zipWithNext { a, b -> a.horizontalDistanceTo(b) }.sum()
@@ -166,6 +173,32 @@ object Challenges {
     /** How many challenges start on furniture, at most. */
     private const val FURNITURE_CHALLENGES = 3
 
+    /** How many challenges run along the top of a piece of furniture, at most, and how long they are. */
+    private const val TOP_CHALLENGES = 2
+    private const val TOP_RUN = 0.6f
+
+    /**
+     * A top the player cannot look down on is no place to build: it has to be at least this far
+     * below the eyes, in metres.
+     */
+    private const val LOOK_DOWN_ON = 0.35f
+
+    /**
+     * What a run can go along the top of. Not a bed, a sofa or a chair: the scan may call a
+     * mattress or a cushion flat, but nobody stands dominoes on a duvet.
+     */
+    private val FIRM_TOPS = setOf(SurfaceKind.TABLE, SurfaceKind.CABINET, SurfaceKind.LEDGE)
+
+    /** How far from the player, in metres, a run along a top may start: further than this is no longer at hand. */
+    private const val TOP_WITHIN = 3.0f
+
+    /** The runs offered on the board, shortest first, in metres. */
+    private val BOARD_RUNS = floatArrayOf(0.45f, 0.7f)
+
+    /** Which ways a run is laid, in degrees to the right of straight ahead: across the view first. */
+    private val ACROSS_FIRST = floatArrayOf(90f, -90f, 60f, 120f, -60f, -120f, 0f, 180f, 30f, -30f, 150f, -150f)
+    private val SLANTING_FIRST = floatArrayOf(60f, 120f, -60f, -120f, 90f, -90f, 30f, 150f, -30f, -150f)
+
     private const val STEP = 0.08f
     private const val SAME_HEIGHT = 0.035f
     private const val ROOM_AROUND = 0.07f
@@ -192,9 +225,7 @@ object Challenges {
      */
     fun make(surfaces: List<LevelSurface>, player: Viewpoint, room: RoomProbe): List<Challenge> {
         val floor = floorHeight(surfaces, player, room) ?: return emptyList()
-        val ahead = Vec3(player.forward.x, 0f, player.forward.z).normalized().let {
-            if (it == Vec3.ZERO) Vec3(0f, 0f, -1f) else it
-        }
+        val ahead = player.levelAhead
         val floorId = surfaces.firstOrNull { it.kind == SurfaceKind.FLOOR }?.id.orEmpty()
         val made = ArrayList<Challenge>()
         // Each kind is looked for twice: first with its start and its bell both in the player's
@@ -211,8 +242,66 @@ object Challenges {
             .mapNotNull { downFrom(it, player.position, floor, room) }
             .take(FURNITURE_CHALLENGES)
             .forEach { made.add(it) }
-        // Every challenge ends on the floor; say which recognised surface that is, where known.
-        return made.map { it.copy(surfaces = (it.surfaces + floorId).filter { id -> id.isNotEmpty() }.distinct()) }
+        // Along the top of furniture, the start and the bell both up there. Nothing falls, so any
+        // height will do that the player can look down on.
+        surfaces
+            .filter { it.kind in FIRM_TOPS && it.height > floor + 0.1f && it.height < player.position.y - LOOK_DOWN_ON }
+            .sortedBy { it.centre.horizontalDistanceTo(player.position) }
+            .mapNotNull { top -> firstOf { alongTheTop(top, player, room, TOP_RUN, ACROSS_FIRST, it) } }
+            .filter { it.start.horizontalDistanceTo(player.position) <= TOP_WITHIN }
+            .take(TOP_CHALLENGES)
+            .forEach { made.add(it) }
+        // Say which recognised surface the floor is for every run that ends there, where known.
+        return made.map { challenge ->
+            if (challenge.bellOn != SurfaceKind.FLOOR) challenge
+            else challenge.copy(surfaces = (challenge.surfaces + floorId).filter { it.isNotEmpty() }.distinct())
+        }
+    }
+
+    /**
+     * Challenges on the board the game brings when the player keeps their room to themselves:
+     * the start and the bell both on it, a short run across the player's view, then a longer
+     * slanting one.
+     *
+     * @param board the board's top.
+     * @param player where the player is.
+     * @param room the board as the challenge maker asks about it.
+     */
+    fun onBoard(board: LevelSurface, player: Viewpoint, room: RoomProbe): List<Challenge> {
+        val seen: (Vec3) -> Boolean = { isInView(player, it) }
+        val anywhere: (Vec3) -> Boolean = { true }
+        return BOARD_RUNS.toList().mapIndexedNotNull { i, length ->
+            val headings = if (i == 0) ACROSS_FIRST else SLANTING_FIRST
+            alongTheTop(board, player, room, length, headings, seen) ?: alongTheTop(board, player, room, length, headings, anywhere)
+        }
+    }
+
+    /**
+     * A straight run [length] metres long with its start and its bell both on [surface], laid in
+     * the first of [headings] that fits, nearest the middle of the surface first.
+     */
+    private fun alongTheTop(
+        surface: LevelSurface,
+        player: Viewpoint,
+        room: RoomProbe,
+        length: Float,
+        headings: FloatArray,
+        wanted: (Vec3) -> Boolean,
+    ): Challenge? {
+        val ahead = player.levelAhead
+        for (middle in placesOn(surface)) {
+            for (heading in headings) {
+                val way = turned(ahead, heading)
+                val start = middle - way * (length / 2f)
+                val bell = middle + way * (length / 2f)
+                if (!wanted(start) || !wanted(bell)) continue
+                if (!hasRoom(start, surface.height, room) || !hasRoom(bell, surface.height, room)) continue
+                if (isOpenAt(start, bell, surface.height, room)) {
+                    return Challenge(start, surface.kind, bell, surface.kind, surfaces = listOf(surface.id).filter { it.isNotEmpty() })
+                }
+            }
+        }
+        return null
     }
 
     /** True when [point] is comfortably inside what the player sees from where they stand. */
@@ -351,9 +440,12 @@ object Challenges {
     }
 
     /** True when dominoes could stand all along the straight way from [from] to [to] on the floor. */
-    private fun isOpenFloor(from: Vec3, to: Vec3, floor: Float, room: RoomProbe): Boolean {
+    private fun isOpenFloor(from: Vec3, to: Vec3, floor: Float, room: RoomProbe): Boolean = isOpenAt(from, to, floor, room)
+
+    /** True when dominoes could stand all along the straight way from [from] to [to] on ground at [height]. */
+    private fun isOpenAt(from: Vec3, to: Vec3, height: Float, room: RoomProbe): Boolean {
         val heading = DominoPath.headingDegrees(from, to)
-        return isOpenLane(from, to, room) && along(from, to).all { room.standsAt(it.x, it.z, floor, heading) }
+        return isOpenLane(from, to, room) && along(from, to).all { room.standsAt(it.x, it.z, height, heading) }
     }
 
     /**

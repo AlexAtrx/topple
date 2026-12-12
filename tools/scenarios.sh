@@ -26,7 +26,7 @@ run() { # run <name> ; expects the line to be built already
   echo "  $1: $(adb logcat -d -s Topple.World:I | grep -E "go:|settled:" | tail -2 | sed -E 's/.*Topple.World: //' | tr '\n' ' ')"
 }
 
-fresh() { "$D" dbg reset; "$D" dbg clear; sleep 0.5; adb logcat -c; }
+fresh() { "$D" dbg reset; "$D" dbg freeplay; "$D" dbg clear; sleep 0.5; adb logcat -c; }
 
 spots() { for p in "$@"; do "$D" dbg spot "$p"; sleep 0.4; done; }
 

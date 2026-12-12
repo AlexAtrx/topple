@@ -127,6 +127,9 @@ through() {
   expect "let go, it comes back in front of everything" "$(sight)" "reachable=true hidden=0.00 inView=true"
 }
 
+# the app now opens in its first challenge; these checks build their own lines in free play
+$D dbg freeplay >/dev/null; sleep 0.4
+
 case "${1:-all}" in
   here) here ;;
   turned) turned ;;

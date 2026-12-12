@@ -33,6 +33,7 @@ import com.pico.spatial.core.lifecycle.Cancellable
 import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Vector3
+import com.toppleroom.app.core.BoardPlace
 import com.toppleroom.app.core.Challenge
 import com.toppleroom.app.core.Challenges
 import com.toppleroom.app.core.DominoDrop
@@ -89,6 +90,13 @@ class ToppleWorld {
 
     val room = RoomColliders(roomRoot)
     internal val surfaces = RoomSurfaces(root)
+
+    /** The board the game brings when the player keeps their room to themselves. */
+    private val board = PlayBoard(roomRoot)
+
+    /** Dots on the ground showing where the first challenge's dominoes go, until there are some. */
+    private val guide = GuideTrail(markersRoot)
+    private var guided = false
 
     private val plan = RunPlan()
 
@@ -148,6 +156,36 @@ class ToppleWorld {
     /** True when the player has placed a bell. */
     val hasBell: Boolean
         get() = bellAt != null
+
+    /** True while the game's own board stands in for the room. */
+    val hasBoard: Boolean
+        get() = board.place != null
+
+    /** The board's top, or null while there is no board. */
+    val boardSurface: LevelSurface?
+        get() = board.surface
+
+    /** True when there is something to build on: the scanned room, or the board. */
+    val hasGround: Boolean
+        get() = room.chunkCount > 0 || hasBoard
+
+    /**
+     * True when the line as built runs right up to the bell: one of its dominoes stands close
+     * to it and faces it, so falling it would strike the bell.
+     */
+    val reachesBell: Boolean
+        get() {
+            val at = bellAt ?: return false
+            return standing.any { footing ->
+                val pose = footing.pose
+                val toBell = Vec3(at.x - pose.base.x, 0f, at.z - pose.base.z)
+                val yaw = Math.toRadians(pose.yawDegrees.toDouble())
+                val facing = Vec3(sin(yaw).toFloat(), 0f, cos(yaw).toFloat())
+                kotlin.math.abs(pose.base.y - at.y) < DominoSpec.HEIGHT / 2f &&
+                    toBell.length <= DominoSpec.HEIGHT + BELL_REACH &&
+                    toBell.normalized().dot(facing) > FACING_THE_BELL
+            }
+        }
 
     /** How many seconds into the run the bell was rung, or null while it has not been. */
     var bellRangAfter: Float? = null
@@ -223,7 +261,19 @@ class ToppleWorld {
         }
     }
 
+    /** Sets the board out at [at], or moves it there. */
+    fun placeBoard(at: BoardPlace) {
+        board.show(at)
+        Log.i(TAG, "board at ${at.centre}")
+    }
+
+    fun removeBoard() {
+        board.remove()
+    }
+
     fun dispose() {
+        guide.dispose()
+        board.remove()
         updates?.cancel()
         updates = null
         hits?.cancel()
@@ -333,9 +383,11 @@ class ToppleWorld {
      * the bell at its end. The player builds the run between them; Undo and Clear leave these
      * two alone.
      *
+     * @param guided true to show a trail of dots from the start to the bell until the player has
+     *   built something: for the very first challenge a player meets.
      * @return true when both places turned out to be usable.
      */
-    fun startChallenge(task: Challenge): Boolean {
+    fun startChallenge(task: Challenge, guided: Boolean = false): Boolean {
         if (!canEdit) return false
         val start = surfaceBelow(task.start.x, task.start.z, task.start.y + RunPlan.DROP_CLEARANCE)
         val bell = surfaceBelow(task.bell.x, task.bell.z, task.bell.y + RunPlan.DROP_CLEARANCE)
@@ -348,6 +400,8 @@ class ToppleWorld {
         plan.placeBell(bell.point)
         plan.keepAsGiven()
         challenge = task
+        this.guided = guided
+        guide.hide()
         standAgainAfterARun()
         rebuild()
         lightUp(task)
@@ -361,6 +415,7 @@ class ToppleWorld {
         if (!canEdit) return
         plan.clearAll()
         challenge = null
+        guided = false
         clearGlows()
         standAgainAfterARun()
         rebuild()
@@ -460,9 +515,9 @@ class ToppleWorld {
         glows.clear()
     }
 
-    /** The level surfaces the headset has recognised that something could stand on. */
+    /** The level surfaces the headset has recognised that something could stand on, and the board if there is one. */
     fun levelSurfaces(): List<LevelSurface> =
-        surfaces.all.mapNotNull { plane ->
+        listOfNotNull(board.surface) + surfaces.all.mapNotNull { plane ->
             val kind = SurfaceKind.of(plane.label) ?: return@mapNotNull null
             val heights = plane.outline.map { it.y }
             val level = heights.isNotEmpty() && heights.max() - heights.min() < LEVEL_SPAN
@@ -702,6 +757,7 @@ class ToppleWorld {
         onFrame?.invoke(deltaSeconds)
         clacks.onFrame(deltaSeconds)
         celebration.onFrame(deltaSeconds)
+        guide.onFrame(deltaSeconds)
         fadeGlows(deltaSeconds)
         swellBell(deltaSeconds)
         if (phase != RunPhase.RUNNING) return
@@ -710,6 +766,7 @@ class ToppleWorld {
         sampleTimer += deltaSeconds
         if (sampleTimer < SAMPLE_INTERVAL) return
         sampleTimer = 0f
+        letGoOfLostDominoes()
         val fallen = fallenCount()
         if (fallen != lastFallen) {
             lastFallen = fallen
@@ -962,6 +1019,7 @@ class ToppleWorld {
         if (centre.normal.y < MIN_FLATNESS) return null
         var lowest = centre.point.y
         var highest = centre.point.y
+        var levellest = centre.normal.y
 
         val yaw = Math.toRadians(yawDegrees.toDouble())
         val forwardX = sin(yaw).toFloat()
@@ -975,6 +1033,7 @@ class ToppleWorld {
                 val corner = surfaceBelow(cornerX, cornerZ, fromHeight) ?: return null
                 lowest = minOf(lowest, corner.point.y)
                 highest = maxOf(highest, corner.point.y)
+                levellest = minOf(levellest, corner.normal.y)
             }
         }
         if (highest - lowest > MAX_PADDED_STEP) return null
@@ -1011,7 +1070,10 @@ class ToppleWorld {
         if (stoppedAt - highest > LEVEL_TOLERANCE) return null
         return Footing(
             DominoPose(Vec3(x, highest, z), yawDegrees),
-            padded = highest - lowest > LEVEL_TOLERANCE,
+            // On ground that is uneven, or tilted even a little, the domino gets a level pad: on
+            // the slanted faces of a scanned ridge it rocks, and the bed frame's edge tipped one
+            // over backwards before Go although its corners were within a millimetre.
+            padded = highest - lowest > LEVEL_TOLERANCE || levellest < LEVEL_NORMAL,
         )
     }
 
@@ -1034,6 +1096,59 @@ class ToppleWorld {
         refreshMarkers()
         phase = if (dominoes.isEmpty()) RunPhase.EMPTY else RunPhase.READY
         runSeconds = 0f
+        refreshGuide()
+    }
+
+    /**
+     * Shows the guide trail while a guided challenge waits for its first line, and takes it away
+     * as soon as the player has built something; it comes back if they undo all of it.
+     */
+    private fun refreshGuide() {
+        val task = challenge
+        if (!guided || task == null || plan.stepCount > 0 || phase != RunPhase.EMPTY) {
+            if (guide.isShown) Log.i(TAG, "guide trail hidden")
+            guide.hide()
+            return
+        }
+        if (!guide.isShown) {
+            val points = guidePoints(task)
+            guide.show(points)
+            Log.i(TAG, "guide trail of ${points.size} dots")
+        }
+    }
+
+    /**
+     * Dots every few centimetres along a way [task] can be done, each on the ground below it,
+     * clear of the green disc at the start and of the bell.
+     */
+    private fun guidePoints(task: Challenge): List<Vec3> {
+        val corners = listOf(task.start) + task.via + task.bell
+        val top = corners.maxOf { it.y } + GUIDE_LOOK_FROM
+        val points = ArrayList<Vec3>()
+        var travelled = 0f
+        var next = GUIDE_CLEAR_OF_START
+        for ((from, to) in corners.zipWithNext()) {
+            val leg = from.horizontalDistanceTo(to)
+            while (leg > 0f && next <= travelled + leg && next <= task.length - GUIDE_CLEAR_OF_BELL) {
+                val point = Vec3.lerp(from, to, (next - travelled) / leg)
+                surfaceBelow(point.x, point.z, top)?.let { points.add(it.point) }
+                next += GUIDE_SPACING
+            }
+            travelled += leg
+        }
+        return points
+    }
+
+    /**
+     * A domino that ran off the edge of the board falls into nothing. Once it is well below
+     * where it stood, it is let go of, rather than left falling for ever.
+     */
+    private fun letGoOfLostDominoes() {
+        dominoes.forEachIndexed { i, domino ->
+            if (!domino.enabled) return@forEachIndexed
+            val y = domino.components[TransformComponent::class.java]?.position?.y ?: return@forEachIndexed
+            if (y < standing[i].pose.base.y - LOST_BELOW) domino.enabled = false
+        }
     }
 
     private fun standUp(index: Int, footing: Footing) {
@@ -1190,6 +1305,20 @@ class ToppleWorld {
         /** How long after the bell the fanfare starts, in seconds. */
         const val FANFARE_DELAY = 0.35f
 
+        /** How squarely a domino must face the bell to strike it when it falls: the cosine of the angle. */
+        const val FACING_THE_BELL = 0.7f
+
+        /** The guide trail: a dot this often along the way, in metres, clear of the start and the bell. */
+        const val GUIDE_SPACING = 0.07f
+        const val GUIDE_CLEAR_OF_START = 0.09f
+        const val GUIDE_CLEAR_OF_BELL = 0.09f
+
+        /** How far above the highest end of the way the ground under the trail is looked for, in metres. */
+        const val GUIDE_LOOK_FROM = 0.3f
+
+        /** A domino this far below where it stood, in metres, has fallen off the edge of everything. */
+        const val LOST_BELOW = 1.0f
+
         /** A domino that would stand this far above or below the surface asked about is not on it. */
         const val STANDS_AT_HEIGHT = 0.03f
 
@@ -1212,6 +1341,9 @@ class ToppleWorld {
 
         /** Height differences under a footprint smaller than this count as level, in metres. */
         const val LEVEL_TOLERANCE = 0.001f
+
+        /** Ground whose normal leans further from straight up than this (about 2.5 degrees) is not level. */
+        const val LEVEL_NORMAL = 0.999f
 
         /**
          * The largest unevenness under a footprint that a level pad may bridge, in metres. A rug

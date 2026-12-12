@@ -89,7 +89,7 @@ class ChallengesTest {
 
         val made = Challenges.make(listOf(floor, surface(SurfaceKind.TABLE, table)), player, roomWith(table))
 
-        val fromTable = made.single { it.startOn == SurfaceKind.TABLE }
+        val fromTable = made.single { it.startOn == SurfaceKind.TABLE && it.dropsDown }
         assertEquals("from the table down to the floor", fromTable.title)
         assertTrue("the start is not on the table: ${fromTable.start}", table.covers(fromTable.start.x, fromTable.start.z))
         assertEquals(0.4f, fromTable.start.y, tolerance)
@@ -105,7 +105,7 @@ class ChallengesTest {
         val table = Box(1.0f..1.6f, -2.0f..-1.4f, top = 0.4f)
 
         val start = Challenges.make(listOf(floor, surface(SurfaceKind.TABLE, table)), player, roomWith(table))
-            .single { it.startOn == SurfaceKind.TABLE }
+            .single { it.startOn == SurfaceKind.TABLE && it.dropsDown }
             .start
 
         assertTrue(start.x - 1.0f >= 0.07f && 1.6f - start.x >= 0.07f)
@@ -144,7 +144,7 @@ class ChallengesTest {
             )
 
         assertTrue(made.none { it.startOn == SurfaceKind.CABINET })
-        assertNotNull(made.singleOrNull { it.startOn == SurfaceKind.CHAIR })
+        assertNotNull(made.singleOrNull { it.startOn == SurfaceKind.CHAIR && it.dropsDown })
     }
 
     @Test
@@ -159,7 +159,7 @@ class ChallengesTest {
                 roomWith(low, high),
             )
 
-        val kinds = made.map { it.startOn }
+        val kinds = made.filter { it.bellOn == SurfaceKind.FLOOR }.map { it.startOn }
         assertEquals("the floor first", SurfaceKind.FLOOR, kinds.first())
         assertEquals(listOf(SurfaceKind.BED, SurfaceKind.TABLE), kinds.filter { it != SurfaceKind.FLOOR })
         assertEquals("furniture after every floor challenge", kinds.sortedBy { it != SurfaceKind.FLOOR }, kinds)
@@ -386,5 +386,121 @@ class ChallengesTest {
 
         assertTrue(abs(table.centre.x - 1.3f) < tolerance && abs(table.centre.z + 1.7f) < tolerance)
         assertEquals(0.4f, table.height, tolerance)
+    }
+
+    @Test
+    fun aLongLowCabinetGivesARunAlongItsTop() {
+        // Too high to fall from, but a fine place to build on.
+        val cabinet = Box(1.0f..2.6f, -2.2f..-1.6f, top = 0.55f)
+
+        val made = Challenges.make(listOf(floor, LevelSurface(SurfaceKind.CABINET, cabinet.corners(), "cab")), player, roomWith(cabinet))
+
+        val along = made.single { it.startOn == SurfaceKind.CABINET }
+        assertEquals("along the cabinet", along.title)
+        assertEquals(SurfaceKind.CABINET, along.bellOn)
+        assertFalse(along.dropsDown)
+        for (point in listOf(along.start, along.bell)) {
+            assertTrue("$point is not on the cabinet", cabinet.covers(point.x, point.z))
+            assertEquals(0.55f, point.y, tolerance)
+        }
+        assertEquals(0.6f, along.length, tolerance)
+        assertEquals("it lights up the cabinet and nothing else", listOf("cab"), along.surfaces)
+        assertEquals("it comes after the floor challenges", made.count { it.startOn == SurfaceKind.FLOOR }, made.indexOf(along))
+    }
+
+    @Test
+    fun aTableAcrossTheRoomIsTooFarToBuildAlong() {
+        val far = Box(4.0f..5.6f, -5.6f..-5.0f, top = 0.7f)
+
+        val made = Challenges.make(listOf(floor, surface(SurfaceKind.TABLE, far)), player, roomWith(far))
+
+        assertTrue(made.none { it.startOn == SurfaceKind.TABLE })
+    }
+
+    @Test
+    fun noRunGoesAlongTheTopOfABedOrASofa() {
+        // Flat as far as the scan can tell, but soft.
+        val bed = Box(1.0f..3.0f, -3.0f..-1.4f, top = 0.6f)
+        val sofa = Box(-3.0f..-1.0f, -2.6f..-1.8f, top = 0.45f)
+
+        val made =
+            Challenges.make(
+                listOf(floor, surface(SurfaceKind.BED, bed), surface(SurfaceKind.SOFA, sofa)),
+                player,
+                roomWith(bed, sofa),
+            )
+
+        assertTrue(made.none { !it.dropsDown && it.startOn != SurfaceKind.FLOOR })
+    }
+
+    @Test
+    fun aTopThePlayerCannotLookDownOnIsNoPlaceToBuild() {
+        val shelf = Box(1.0f..2.6f, -2.2f..-1.6f, top = 1.4f)
+
+        val made = Challenges.make(listOf(floor, surface(SurfaceKind.CABINET, shelf)), player, roomWith(shelf))
+
+        assertTrue(made.none { it.startOn == SurfaceKind.CABINET })
+    }
+
+    @Test
+    fun onTheBoardTheFirstChallengeRunsAcrossTheMiddleOfIt() {
+        val (board, viewer) = boardAndViewer()
+
+        val first = Challenges.onBoard(board.surface(), viewer, boardOnly(board)).first()
+
+        assertEquals("along the board", first.title)
+        assertEquals(SurfaceKind.BOARD, first.startOn)
+        assertEquals(SurfaceKind.BOARD, first.bellOn)
+        assertEquals(0.45f, first.length, tolerance)
+        val way = first.bell - first.start
+        assertEquals("it runs straight across the view", 0f, way.dot(board.ahead), 0.02f)
+        assertTrue("it runs from left to right", way.dot(board.across) > 0f)
+        assertEquals(board.centre.y, first.start.y, tolerance)
+        assertEquals(listOf(BoardPlace.ID), first.surfaces)
+    }
+
+    @Test
+    fun theSecondChallengeOnTheBoardIsLongerAndSlants() {
+        val (board, viewer) = boardAndViewer()
+
+        val second = Challenges.onBoard(board.surface(), viewer, boardOnly(board))[1]
+
+        assertEquals(0.7f, second.length, tolerance)
+        assertTrue("it does not slant", kotlin.math.abs((second.bell - second.start).dot(board.ahead)) > 0.1f)
+    }
+
+    @Test
+    fun everyChallengeOnTheBoardStaysOnItAwayFromItsEdgesAndInView() {
+        val (board, viewer) = boardAndViewer()
+
+        val made = Challenges.onBoard(board.surface(), viewer, boardOnly(board))
+
+        assertEquals(2, made.size)
+        for (challenge in made) {
+            for (point in listOf(challenge.start, challenge.bell)) {
+                val offset = point - board.centre
+                assertTrue("$point is near the edge", kotlin.math.abs(offset.dot(board.across)) <= BoardPlace.WIDTH / 2f - 0.07f)
+                assertTrue("$point is near the edge", kotlin.math.abs(offset.dot(board.ahead)) <= BoardPlace.DEPTH / 2f - 0.07f)
+                val seen = viewer.sees(point)
+                assertNotNull(seen)
+                assertTrue("$point is at $seen in the view", abs(seen!!.right) <= 0.65f && abs(seen.up) <= 0.65f)
+            }
+        }
+    }
+
+    /** The board in front of a player at the origin, and that player looking down at it. */
+    private fun boardAndViewer(): Pair<BoardPlace, Viewpoint> {
+        val level = Viewpoint(Vec3(0f, 1.6f, 0f), forward = Vec3(0f, 0f, -1f), right = Vec3(1f, 0f, 0f), up = Vec3(0f, 1f, 0f))
+        val board = BoardPlace.inFrontOf(level)
+        val forward = (board.centre - level.position).normalized()
+        val right = Vec3(1f, 0f, 0f)
+        return board to Viewpoint(level.position, forward, right, right.cross(forward))
+    }
+
+    /** A room that is nothing but the board: its top where it is, and nothing at all anywhere else. */
+    private fun boardOnly(board: BoardPlace) = RoomProbe { x, z, fromHeight ->
+        val offset = Vec3(x, board.centre.y, z) - board.centre
+        val onIt = abs(offset.dot(board.across)) <= BoardPlace.WIDTH / 2f && abs(offset.dot(board.ahead)) <= BoardPlace.DEPTH / 2f
+        if (onIt && board.centre.y <= fromHeight) Ground(board.centre.y, true) else null
     }
 }

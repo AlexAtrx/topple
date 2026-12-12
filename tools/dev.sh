@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # dev helper: build, install, launch and drive the app in the pico emulator.
-# usage: tools/dev.sh <build|test|install|launch|run|dbg|tap|drag|gaze|aim|aims|park|press|log|state|flat|shot> [args]
+# usage: tools/dev.sh <build|test|install|launch|launch-private|allow-room|run|dbg|tap|drag|gaze|aim|aims|park|press|log|state|flat|shot> [args]
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,16 +23,42 @@ case "$cmd" in
   install) pico-cli app install "$APK" | tail -1 ;;
   launch)
     # grant the room permission up front so no dialog blocks a scripted run
+    "$0" allow-room
     adb shell pm grant "$PKG" com.picovr.permission.SPATIAL_DATA 2>/dev/null || true
     adb shell am force-stop "$PKG"
     adb logcat -c
     pico-cli app launch "$PKG" >/dev/null
     for _ in $(seq 1 60); do
-      if adb logcat -d -s Topple.Stage:I | grep -q "room ready"; then exit 0; fi
+      ready="$(adb logcat -d -s Topple.Stage:I | grep "room ready" | tail -1 || true)"
+      if [ -n "$ready" ]; then
+        # the scan must lie where the headset says the floor is
+        python3 -c "import re,sys; m=re.search(r'recognised at ([-0-9.E]+), scanned at ([-0-9.E]+)', sys.argv[1]); sys.exit(0 if m is None or abs(float(m.group(1))-float(m.group(2))) < 0.1 else 1)" "$ready" \
+          || echo "warning: the room scan does not line up with the floor: ${ready##*: }" >&2
+        exit 0
+      fi
       sleep 0.5
     done
     echo "room scan did not settle within 30 s" >&2
     exit 1
+    ;;
+  launch-private)
+    # launches as a player who keeps the room private for good: the permission is refused at
+    # once, without a dialog, and the game sets out its own board. undo with allow-room.
+    adb shell pm revoke "$PKG" com.picovr.permission.SPATIAL_DATA 2>/dev/null || true
+    adb shell pm set-permission-flags "$PKG" com.picovr.permission.SPATIAL_DATA user-set user-fixed
+    adb shell am force-stop "$PKG"
+    adb logcat -c
+    pico-cli app launch "$PKG" >/dev/null
+    for _ in $(seq 1 40); do
+      if adb logcat -d -s Topple.Stage:I | grep -q "board ready"; then exit 0; fi
+      sleep 0.5
+    done
+    echo "the board did not appear within 20 s" >&2
+    exit 1
+    ;;
+  allow-room) # lets Android ask for the room again, and grants it
+    adb shell pm clear-permission-flags "$PKG" com.picovr.permission.SPATIAL_DATA user-set user-fixed 2>/dev/null || true
+    adb shell pm grant "$PKG" com.picovr.permission.SPATIAL_DATA 2>/dev/null || true
     ;;
   run)     "$0" build && "$0" install && "$0" launch ;;
   dbg)     # dbg <command> [argument], e.g. dbg spot "0.3,0.6,-0.8"
@@ -45,12 +71,17 @@ case "$cmd" in
     ;;
   tap)     pico-cli emulator input tap --source eye_hand --x "$1" --y "$2" >/dev/null ;;
   drag)    pico-cli emulator input drag "$1" --source eye_hand >/dev/null ;;
-  aims)    # prints "name x y" for the text and each button of the panel: where a tap must aim to pinch it
-    adb logcat -c; "$0" dbg aims; sleep 0.6
-    adb logcat -d -s Topple.Stage:I | sed -n -E 's/.*Topple.Stage: aim ([A-Za-z]+)[A-Za-z ]* ([-0-9.E]+) ([-0-9.E]+)$/\1 \2 \3/p' ;;
+  aims)    # prints "name x y" for the text and each button of the panel: where a tap must aim to pinch it.
+           # reads only what the app says after asking, and leaves the log alone for the caller
+    before="$(adb logcat -d -s Topple.Stage:I | wc -l)"
+    "$0" dbg aims; sleep 0.6
+    adb logcat -d -s Topple.Stage:I | tail -n +"$((before + 1))" \
+      | sed -n -E 's/.*Topple.Stage: aim ([A-Za-z]+)[A-Za-z ]* ([-0-9.E]+) ([-0-9.E]+)$/\1 \2 \3/p' ;;
   aim)     # prints the tap coordinates "x y" that send a pinch to the room point "x,y,z"
-    adb logcat -c; "$0" dbg aim "$1"; sleep 0.5
-    adb logcat -d -s Topple.Stage:I | sed -n -E 's/.*Topple.Stage: aim point ([-0-9.E]+) ([-0-9.E]+)$/\1 \2/p' | tail -1 ;;
+    before="$(adb logcat -d -s Topple.Stage:I | wc -l)"
+    "$0" dbg aim "$1"; sleep 0.5
+    adb logcat -d -s Topple.Stage:I | tail -n +"$((before + 1))" \
+      | sed -n -E 's/.*Topple.Stage: aim point ([-0-9.E]+) ([-0-9.E]+)$/\1 \2/p' | tail -1 ;;
   gaze)    # moves the injected gaze to a tap position without pinching anything in the room.
            # needed because the first tap after the gaze changes target repeats the previous press.
     "$0" dbg deaf on; sleep 0.2
