@@ -210,6 +210,9 @@ object Challenges {
     /** How far from the centre of the player's view a start or a bell may be, as a tangent (about 33 degrees). */
     private const val IN_VIEW = 0.65f
 
+    /** How high above a start or a bell the player has to be able to see, in metres: about the bell's top. */
+    private const val SIGHT_ABOVE = 0.06f
+
     /** The cosine of the sharpest turn a corner may ask for: a little past a right angle. */
     private const val SHARPEST_TURN = -0.35f
 
@@ -230,7 +233,7 @@ object Challenges {
         val made = ArrayList<Challenge>()
         // Each kind is looked for twice: first with its start and its bell both in the player's
         // view, so that they see the whole task at once, and only then anywhere at all.
-        val seen: (Vec3) -> Boolean = { isInView(player, it) }
+        val seen: (Vec3) -> Boolean = { isInView(player, it, room) }
         val anywhere: (Vec3) -> Boolean = { true }
         fun firstOf(find: ((Vec3) -> Boolean) -> Challenge?) = find(seen) ?: find(anywhere)
         firstOf { alongTheFloor(player.position, ahead, floor, SHORT_RUN, room, it) }?.let { made.add(it) }
@@ -268,7 +271,7 @@ object Challenges {
      * @param room the board as the challenge maker asks about it.
      */
     fun onBoard(board: LevelSurface, player: Viewpoint, room: RoomProbe): List<Challenge> {
-        val seen: (Vec3) -> Boolean = { isInView(player, it) }
+        val seen: (Vec3) -> Boolean = { isInView(player, it, room) }
         val anywhere: (Vec3) -> Boolean = { true }
         return BOARD_RUNS.toList().mapIndexedNotNull { i, length ->
             val headings = if (i == 0) ACROSS_FIRST else SLANTING_FIRST
@@ -304,10 +307,14 @@ object Challenges {
         return null
     }
 
-    /** True when [point] is comfortably inside what the player sees from where they stand. */
-    private fun isInView(player: Viewpoint, point: Vec3): Boolean {
+    /**
+     * True when [point] is comfortably inside what the player sees from where they stand, and
+     * nothing real hides it from them: real furniture hides the pieces behind it.
+     */
+    private fun isInView(player: Viewpoint, point: Vec3, room: RoomProbe): Boolean {
         val seen = player.sees(point) ?: return false
-        return abs(seen.right) <= IN_VIEW && abs(seen.up) <= IN_VIEW
+        if (abs(seen.right) > IN_VIEW || abs(seen.up) > IN_VIEW) return false
+        return room.isOpen(player.position, Vec3(point.x, point.y + SIGHT_ABOVE, point.z))
     }
 
     /** How high the floor is: the recognised floor if there is one, else whatever is under the player. */

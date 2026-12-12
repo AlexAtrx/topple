@@ -30,7 +30,7 @@ import java.util.UUID
  * game's space has shifted against the room since a chunk came in (the headset re-centred), the
  * chunk is moved back onto the room it stands for.
  */
-class RoomColliders(private val parent: Entity) {
+class RoomColliders(private val parent: Entity, private val look: RoomLook? = null) {
     private class Chunk(val entity: Entity, val vertexCount: Int, val triangleCount: Int)
 
     private val chunks = HashMap<UUID, Chunk>()
@@ -95,13 +95,14 @@ class RoomColliders(private val parent: Entity) {
                         // Interactable, so that pinching a real surface reaches the app as a tap
                         // carrying the 3D point that was looked at.
                         entity.components.set(InteractableComponent())
+                        look?.dressChunk(entity, mesh)
                         if (wireframe) showWireframe(entity, mesh)
                         parent.addChild(entity)
                         chunks[id] = Chunk(entity, vertexCount, triangleCount)
                         revision++
                         shape.close()
                         surface.close()
-                        if (!wireframe) mesh.close()
+                        mesh.close()
                     }
                     .onFailure { Log.e(TAG, "could not build a collider for room chunk $id", it) }
             }

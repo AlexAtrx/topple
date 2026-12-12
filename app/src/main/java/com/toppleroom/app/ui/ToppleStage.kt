@@ -195,6 +195,9 @@ fun ToppleStage() {
                     "panel" -> placer.hold(argument?.toFloatOrNull())
                     "sight" -> Log.i(TAG, "sight: ${placer.describe()}")
                     "deaf" -> ignoreRoomPinches[0] = argument == "on"
+                    // "on" or "off": real furniture hiding pieces, the room drawn as a tint, shadows
+                    "occlude", "xray" -> world.look.set(command, argument == "on")
+                    "shadows" -> world.showShadows(argument != "off")
                     // A flat spot the player is looking at that a pinch can reach, for scripted tests.
                     "look" -> Log.i(TAG, "look ${spotInView(viewpoint(headTracker, world), world, placer)}")
                     "aims" -> logAims(viewpoint(headTracker, world), placer, panelParts, argument == "mark", world)

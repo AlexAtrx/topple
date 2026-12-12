@@ -503,4 +503,51 @@ class ChallengesTest {
         val onIt = abs(offset.dot(board.across)) <= BoardPlace.WIDTH / 2f && abs(offset.dot(board.ahead)) <= BoardPlace.DEPTH / 2f
         if (onIt && board.centre.y <= fromHeight) Ground(board.centre.y, true) else null
     }
+    @Test
+    fun theStartAndTheBellAreWhereThePlayerCanSeeThemPastTheFurniture() {
+        // A wardrobe right in front of the player hides the floor behind it.
+        val wardrobe = Box(-0.6f..0.6f, -1.15f..-0.95f, top = 2.0f)
+        val room = roomSeenWith(wardrobe)
+
+        val first = Challenges.make(listOf(floor), player, room).first()
+
+        for (point in listOf(first.start, first.bell)) {
+            val top = Vec3(point.x, point.y + 0.06f, point.z)
+            assertTrue("$point is hidden behind the wardrobe", room.isOpen(player.position, top))
+            val seen = player.sees(point)
+            assertTrue("$point is out of view at $seen", seen != null && abs(seen.right) <= 0.65f && abs(seen.up) <= 0.65f)
+        }
+    }
+
+    /** Like [roomWith], but its boxes also stand in the way of a line of sight, as the scan does. */
+    private fun roomSeenWith(vararg boxes: Box): RoomProbe {
+        val ground = roomWith(*boxes)
+        return object : RoomProbe {
+            override fun below(x: Float, z: Float, fromHeight: Float) = ground.below(x, z, fromHeight)
+
+            override fun isOpen(from: Vec3, to: Vec3) = boxes.none { crosses(from, to, it) }
+        }
+    }
+
+    /** True when the straight line from [from] to [to] passes through [box], from the floor to its top. */
+    private fun crosses(from: Vec3, to: Vec3, box: Box): Boolean {
+        val start = floatArrayOf(from.x, from.y, from.z)
+        val way = floatArrayOf(to.x - from.x, to.y - from.y, to.z - from.z)
+        val low = floatArrayOf(box.x.start, 0f, box.z.start)
+        val high = floatArrayOf(box.x.endInclusive, box.top, box.z.endInclusive)
+        var enter = 0f
+        var leave = 1f
+        for (axis in 0..2) {
+            if (abs(way[axis]) < 1e-9f) {
+                if (start[axis] < low[axis] || start[axis] > high[axis]) return false
+                continue
+            }
+            val a = (low[axis] - start[axis]) / way[axis]
+            val b = (high[axis] - start[axis]) / way[axis]
+            enter = maxOf(enter, minOf(a, b))
+            leave = minOf(leave, maxOf(a, b))
+            if (enter > leave) return false
+        }
+        return true
+    }
 }

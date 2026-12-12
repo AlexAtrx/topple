@@ -38,8 +38,7 @@ internal class GuideTrail(private val parent: Entity) {
                 }
         val dotMaterial =
             material
-                ?: UnlitMaterial.create().also {
-                    it.setBaseColor(Color4(1f, 0.94f, 0.78f, 1f))
+                ?: RoomLook.solidUnlit(Color4(1f, 0.94f, 0.78f, 1f)).also {
                     it.toGlobal()
                     material = it
                 }

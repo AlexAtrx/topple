@@ -46,10 +46,12 @@ import com.toppleroom.app.core.Palette
 import com.toppleroom.app.core.Rgb
 import com.toppleroom.app.core.RoomProbe
 import com.toppleroom.app.core.RunPlan
+import com.toppleroom.app.core.ShadowPatch
 import com.toppleroom.app.core.Stars
 import com.toppleroom.app.core.SurfaceKind
 import com.toppleroom.app.core.Vec3
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -88,7 +90,12 @@ class ToppleWorld {
     private val piecesRoot = Entity().apply { setName("Pieces") }
     private val markersRoot = Entity().apply { setName("Markers") }
 
-    val room = RoomColliders(roomRoot)
+    /** Lets real furniture hide the pieces behind it. */
+    val look = RoomLook()
+    val room = RoomColliders(roomRoot, look)
+
+    /** Soft shadows under the pieces. */
+    private val shadows = ContactShadows(markersRoot)
     internal val surfaces = RoomSurfaces(root)
 
     /** The board the game brings when the player keeps their room to themselves. */
@@ -100,13 +107,74 @@ class ToppleWorld {
 
     private val plan = RunPlan()
 
-    /** Where dominoes should stand for the current plan. */
-    private var layout: List<Footing> = emptyList()
+    /** Where dominoes are meant to go for the current plan, in order along the line. */
+    private var drops: List<DominoDrop> = emptyList()
 
-    /** The domino entities, the footing each was stood up on, and its pad if it needed one. */
+    /**
+     * How the domino for each of the first [drops] stands, worked out when it was first stood
+     * up; null for a drop with no good place. Kept through Reset, so a line stands up again
+     * without testing every place again.
+     */
+    private val fitted = ArrayList<Footing?>()
+
+    /** How many of the [drops] have been dealt with: their dominoes stand, or they have none. */
+    private var dealt = 0
+
+    /** Where the bell stood when [fitted] was worked out: dominoes keep clear of it. */
+    private var fittedAroundBell: Vec3? = null
+
+    /**
+     * The domino bodies, the footing each was stood up on, its pad if it needed one, and how it
+     * looks. They are stood up a few at a time, from the start of the line on (see
+     * [standUpSome]), so a long line rises along its length instead of stalling one frame.
+     */
     private val dominoes = ArrayList<Entity>()
     private val standing = ArrayList<Footing>()
     private val pads = ArrayList<Entity?>()
+    private val faces = ArrayList<Face>()
+
+    /**
+     * What is seen of a domino: its visible box, a child of the body so it can grow up from the
+     * ground without the body changing size, and its shadow.
+     */
+    private class Face(val model: Entity, val shadow: ContactShadows.Shadow, val drop: Int) {
+        /** How far the domino has risen since it was stood up, from 0 to 1. */
+        var grown = 0f
+
+        /** The body's position and rotation, and [grown], when the shadow was last laid; NaN for never. */
+        val shadowFor = FloatArray(8) { Float.NaN }
+
+        /**
+         * True, and noted, when the body is not where the shadow was last laid for it (by more
+         * than [SHADOW_STILL]), or the domino has risen since.
+         */
+        fun moved(x: Float, y: Float, z: Float, qx: Float, qy: Float, qz: Float, qw: Float): Boolean {
+            now[0] = x
+            now[1] = y
+            now[2] = z
+            now[3] = qx
+            now[4] = qy
+            now[5] = qz
+            now[6] = qw
+            now[7] = grown
+            // Written so that NaN, never laid, counts as moved.
+            if (now.indices.all { kotlin.math.abs(now[it] - shadowFor[it]) < SHADOW_STILL }) return false
+            now.copyInto(shadowFor)
+            return true
+        }
+
+        private val now = FloatArray(8)
+    }
+
+    /** False hides every shadow, to compare. */
+    private var shadowsShown = true
+
+    /** When the current lot of dominoes began to be stood up, and how much of that was work. */
+    private var standingStarted = 0L
+    private var standingWork = 0L
+    private var standingFrames = 0
+    private var bellShadow: ContactShadows.Shadow? = null
+    private var bellPatch: ShadowPatch? = null
 
     // Shared by every domino; creating these per piece made each pinch stall for most of a second.
     private var dominoMesh: MeshResource? = null
@@ -296,6 +364,8 @@ class ToppleWorld {
         fitProbe = null
         dominoMaterials.values.forEach { it.close() }
         dominoMaterials.clear()
+        shadows.dispose()
+        look.dispose()
     }
 
     /**
@@ -338,7 +408,7 @@ class ToppleWorld {
         if (!plan.add(snapped.point)) return false
         standAgainAfterARun()
         rebuild()
-        Log.i(TAG, "spot ${plan.waypoints.size} at ${snapped.point}: ${dominoes.size} dominoes")
+        Log.i(TAG, "spot ${plan.waypoints.size} at ${snapped.point}: ${drops.size} places")
         return true
     }
 
@@ -354,7 +424,7 @@ class ToppleWorld {
         if (!plan.addStroke(points)) return false
         standAgainAfterARun()
         rebuild()
-        Log.i(TAG, "curve of ${points.size} points: ${dominoes.size} dominoes")
+        Log.i(TAG, "curve of ${points.size} points: ${drops.size} places")
         return true
     }
 
@@ -596,7 +666,7 @@ class ToppleWorld {
     /** Shows a dot where the curve being drawn has reached, so the player sees the line grow. */
     fun previewPoint(at: Vec3) {
         val mesh = MeshResource.createCylinder(MARKER_HEIGHT, PREVIEW_RADIUS)
-        val material = UnlitMaterial.create().apply { setBaseColor(Color4(1f, 0.85f, 0.25f, 1f)) }
+        val material = RoomLook.solidUnlit(Color4(1f, 0.85f, 0.25f, 1f))
         val dot = ModelEntity(mesh, material)
         dot.setName("preview")
         dot.components[TransformComponent::class.java]?.setPosition(
@@ -627,6 +697,7 @@ class ToppleWorld {
             if (snapped != null && snapped.normal.y >= MIN_FLATNESS) plan.add(snapped.point)
         }
         rebuild()
+        standUpRest()
         return dominoes.size
     }
 
@@ -658,17 +729,20 @@ class ToppleWorld {
 
     /** Puts every piece back where it was built. */
     fun reset() {
-        val started = System.nanoTime()
         clearPieces()
         syncPieces()
-        Log.i(TAG, "reset ${dominoes.size} dominoes in ${(System.nanoTime() - started) / 1_000_000} ms")
+        Log.i(TAG, "reset: standing the line up again")
     }
 
     /** Starts the chain reaction by tipping the first domino toward the second. */
     fun go() {
-        if (phase != RunPhase.READY || dominoes.isEmpty()) return
+        if (phase != RunPhase.READY) return
+        // Dominoes still waiting to be stood up, or still rising, are finished at once.
+        standUpRest()
+        faces.forEach { growFace(it, 1f) }
+        if (dominoes.isEmpty()) return
         val first = dominoes.first()
-        val yaw = Math.toRadians(layout.first().pose.yawDegrees.toDouble())
+        val yaw = Math.toRadians(standing.first().pose.yawDegrees.toDouble())
         val forward = Vec3(sin(yaw).toFloat(), 0f, cos(yaw).toFloat())
         val axis = Vec3.UP.cross(forward) // spinning about this axis tips the top toward `forward`
         first.components.set(
@@ -755,6 +829,9 @@ class ToppleWorld {
 
     private fun tick(deltaSeconds: Float) {
         onFrame?.invoke(deltaSeconds)
+        standUpSome(deltaSeconds)
+        growFaces(deltaSeconds)
+        followShadows()
         clacks.onFrame(deltaSeconds)
         celebration.onFrame(deltaSeconds)
         guide.onFrame(deltaSeconds)
@@ -811,18 +888,8 @@ class ToppleWorld {
                 Vector3(1f, 1f, 1f),
             )
         )
-        val brass =
-            PhysicallyBasedMaterial.create(BlendingMode.OPAQUE).apply {
-                setBaseColor(Color4(1f, 0.76f, 0.2f, 1f))
-                setRoughness(0.3f)
-                setMetallic(0.7f)
-            }
-        val dark =
-            PhysicallyBasedMaterial.create(BlendingMode.OPAQUE).apply {
-                setBaseColor(Color4(0.16f, 0.13f, 0.11f, 1f))
-                setRoughness(0.6f)
-                setMetallic(0.2f)
-            }
+        val brass = RoomLook.solidPbr(Color4(1f, 0.76f, 0.2f, 1f), roughness = 0.3f, metallic = 0.7f)
+        val dark = RoomLook.solidPbr(Color4(0.16f, 0.13f, 0.11f, 1f), roughness = 0.6f, metallic = 0.2f)
         fun part(mesh: MeshResource, material: PhysicallyBasedMaterial, height: Float) {
             val model = ModelEntity(mesh, material)
             model.components[TransformComponent::class.java]?.setPosition(Vector3(0f, height - domeCentre, 0f))
@@ -856,6 +923,16 @@ class ToppleWorld {
         piecesRoot.addChild(entity)
         bell = entity
         bellAt = at
+        val bellHeight = domeCentre + BELL_DOME_RADIUS
+        val patch =
+            ShadowPatch.under(
+                Vec3(at.x, at.y + bellHeight / 2f, at.z),
+                RIGHT, Vec3.UP, FORWARD,
+                BELL_BASE_RADIUS, bellHeight / 2f, BELL_BASE_RADIUS,
+                at.y,
+            )
+        bellPatch = patch
+        bellShadow = shadows.make().also { if (shadowsShown) it.place(patch) }
         bellHits =
             scene.subscribe(CollisionEvents.Enter::class.java, entity) { hit ->
                 val other = if (hit.entityA == entity) hit.entityB else hit.entityA
@@ -915,6 +992,9 @@ class ToppleWorld {
         bellRing = null
         bell?.destroy()
         bell = null
+        bellShadow?.remove()
+        bellShadow = null
+        bellPatch = null
         bellAt = null
         bellRangAfter = null
         bellSwell = 0f
@@ -955,7 +1035,7 @@ class ToppleWorld {
     /** An upright, unlit cylinder centred on [centre], for marks that nothing collides with. */
     private fun pillar(radius: Float, height: Float, centre: Vec3, color: Color4): Entity {
         val mesh = MeshResource.createCylinder(height, radius)
-        val material = UnlitMaterial.create().apply { setBaseColor(color) }
+        val material = RoomLook.solidUnlit(color)
         val entity = ModelEntity(mesh, material)
         entity.setName("marker")
         entity.components[TransformComponent::class.java]?.setPosition(centre.toVector3())
@@ -965,15 +1045,27 @@ class ToppleWorld {
         return entity
     }
 
-    /** Works out where dominoes stand for the current plan, then stands them up. */
+    /**
+     * Brings the line in step with the plan. Dominoes at the start of the line whose drops have
+     * not changed stay as they are; the rest are worked out and stood up over the next frames,
+     * so extending a long line costs no more than its new part.
+     */
     private fun rebuild() {
         val started = System.nanoTime()
         syncBell()
-        val places = ArrayList<Footing>()
-        for (drop in plan.dominoDrops()) standingPlace(drop, places)?.let { places.add(it) }
-        layout = places
+        val wanted = plan.dominoDrops()
+        var keep = 0
+        // Where the bell moved, every place has to be tested again.
+        if (bellAt == fittedAroundBell) {
+            while (keep < drops.size && keep < wanted.size && drops[keep] == wanted[keep]) keep++
+        }
+        while (fitted.size > keep) fitted.removeAt(fitted.lastIndex)
+        while (faces.isNotEmpty() && faces.last().drop >= keep) removeDomino(dominoes.lastIndex)
+        dealt = minOf(dealt, keep)
+        drops = wanted
+        fittedAroundBell = bellAt
         syncPieces()
-        Log.i(TAG, "rebuilt ${dominoes.size} dominoes in ${(System.nanoTime() - started) / 1_000_000} ms")
+        Log.i(TAG, "rebuilt: ${drops.size} places, the first $keep unchanged, in ${(System.nanoTime() - started) / 1_000_000} ms")
     }
 
     /**
@@ -1077,24 +1169,15 @@ class ToppleWorld {
         )
     }
 
-    /**
-     * Makes the standing dominoes match [layout], touching as few as possible: pieces at the
-     * start of the line that have not changed are left alone, so extending a line only stands
-     * up the new part.
-     */
+    /** After the line changed: the marks, the guide and the phase follow it. */
     private fun syncPieces() {
-        var keep = 0
-        while (keep < standing.size && keep < layout.size && standing[keep] == layout[keep]) keep++
-        for (i in dominoes.lastIndex downTo keep) {
-            dominoes.removeAt(i).destroy()
-            pads.removeAt(i)?.destroy()
-            standing.removeAt(i)
-        }
-        for (i in keep until layout.size) standUp(i, layout[i])
+        standingStarted = System.nanoTime()
+        standingWork = 0L
+        standingFrames = 0
         clearStopMarker()
         bellRangAfter = null
         refreshMarkers()
-        phase = if (dominoes.isEmpty()) RunPhase.EMPTY else RunPhase.READY
+        phase = if (drops.isEmpty()) RunPhase.EMPTY else RunPhase.READY
         runSeconds = 0f
         refreshGuide()
     }
@@ -1151,7 +1234,53 @@ class ToppleWorld {
         }
     }
 
-    private fun standUp(index: Int, footing: Footing) {
+    /**
+     * Deals with the next few [drops]: works out where each domino can stand and stands it up,
+     * from the start of the line on, as many as [STAND_UP_RATE] allows and the frame's time
+     * budget leaves room for.
+     */
+    private fun standUpSome(deltaSeconds: Float) {
+        if (dealt >= drops.size) return
+        val started = System.nanoTime()
+        val most = (STAND_UP_RATE * deltaSeconds).roundToInt().coerceAtLeast(1)
+        var stood = 0
+        while (dealt < drops.size && stood < most && System.nanoTime() - started < FRAME_BUDGET_NANOS) {
+            if (dealNext()) stood++
+        }
+        standingWork += System.nanoTime() - started
+        standingFrames++
+        if (dealt >= drops.size) doneStanding()
+    }
+
+    /** Stands up every domino still waiting, at once. */
+    private fun standUpRest() {
+        if (dealt >= drops.size) return
+        val started = System.nanoTime()
+        while (dealt < drops.size) dealNext()
+        standingWork += System.nanoTime() - started
+        doneStanding()
+    }
+
+    /** Where the next drop's domino stands, worked out unless it is known, and stands it up. True if one stood up. */
+    private fun dealNext(): Boolean {
+        val index = dealt++
+        val footing = if (index < fitted.size) fitted[index] else standingPlace(drops[index], standing).also { fitted.add(it) }
+        if (footing == null) return false
+        standUp(dominoes.size, footing, index)
+        return true
+    }
+
+    private fun doneStanding() {
+        // Places were planned but not one domino fits: there is nothing to run.
+        if (dominoes.isEmpty() && phase == RunPhase.READY) phase = RunPhase.EMPTY
+        Log.i(
+            TAG,
+            "stood up ${dominoes.size} dominoes over $standingFrames frames in " +
+                "${(System.nanoTime() - standingStarted) / 1_000_000} ms (${standingWork / 1_000_000} ms of work)",
+        )
+    }
+
+    private fun standUp(index: Int, footing: Footing, drop: Int) {
         val pose = footing.pose
         val size = Vector3(DominoSpec.WIDTH, DominoSpec.HEIGHT, DominoSpec.THICKNESS)
         // toGlobal() keeps a shared resource alive when a domino that uses it is destroyed;
@@ -1166,12 +1295,7 @@ class ToppleWorld {
         val material =
             dominoMaterials.getOrPut(colorKey) {
                 val color = Palette.runColor(index)
-                PhysicallyBasedMaterial.create(BlendingMode.OPAQUE).apply {
-                    setBaseColor(Color4(color.r, color.g, color.b, 1f))
-                    setRoughness(0.45f)
-                    setMetallic(0f)
-                    toGlobal()
-                }
+                RoomLook.solidPbr(Color4(color.r, color.g, color.b, 1f), roughness = 0.45f, metallic = 0f).apply { toGlobal() }
             }
         // generateByShapesAndDensity consumes (closes) the shapes it is given, so it gets a
         // throwaway shape and the result is copied for each domino.
@@ -1185,14 +1309,16 @@ class ToppleWorld {
         val shape = ShapeResource.createBox(size)
         val surface = PhysicsMaterialResource(0.6f, 0.5f, 0.05f)
 
-        val domino = ModelEntity(mesh, material)
+        // The body takes part in the physics; the face is what is seen of it.
+        val domino = Entity()
         domino.setName("$DOMINO_PREFIX$index")
-        domino.components[TransformComponent::class.java]?.apply {
-            setPosition(
-                Vector3(pose.base.x, pose.base.y + DominoSpec.HEIGHT / 2f + REST_GAP, pose.base.z)
+        domino.components.set(
+            TransformComponent(
+                Vector3(pose.base.x, pose.base.y + DominoSpec.HEIGHT / 2f + REST_GAP, pose.base.z),
+                EulerAngles(0f, pose.yawDegrees, 0f),
+                Vector3(1f, 1f, 1f),
             )
-            setEulerAngles(EulerAngles(0f, pose.yawDegrees, 0f))
-        }
+        )
         domino.components.set(
             CollisionComponent(
                 listOf(shape),
@@ -1203,12 +1329,97 @@ class ToppleWorld {
             )
         )
         domino.components.set(RigidBodyComponent(MassProperties(massTemplate), RigidBodyMode.DYNAMIC))
+        val model = ModelEntity(mesh, material)
+        model.setName("face")
+        domino.addChild(model)
         piecesRoot.addChild(domino)
         dominoes.add(domino)
         pads.add(if (footing.padded) levelPad(pose) else null)
         standing.add(footing)
+        val face = Face(model, shadows.make(), drop)
+        faces.add(face)
+        growFace(face, 0f)
         shape.close()
         surface.close()
+    }
+
+    /** Lets every domino that is still rising rise a little more. */
+    private fun growFaces(deltaSeconds: Float) {
+        for (face in faces) if (face.grown < 1f) growFace(face, face.grown + deltaSeconds / RISE_SECONDS)
+    }
+
+    /**
+     * Shows [face] [grown] of the way up: it rises from the ground, overshoots a little and
+     * settles, like a domino set down smartly. Only the face changes size, never the body.
+     */
+    private fun growFace(face: Face, grown: Float) {
+        face.grown = grown.coerceIn(0f, 1f)
+        val t = face.grown
+        // An ease-out with a small overshoot near the end.
+        val rise = if (t >= 1f) 1f else 1f + (1f + RISE_OVERSHOOT) * (t - 1f) * (t - 1f) * (t - 1f) + RISE_OVERSHOOT * (t - 1f) * (t - 1f)
+        val height = rise.coerceAtLeast(0.02f)
+        face.model.components[TransformComponent::class.java]?.apply {
+            setScaleVector(Vector3(1f, height, 1f))
+            // The bottom stays on the ground while the top rises.
+            setPosition(Vector3(0f, (height - 1f) * DominoSpec.HEIGHT / 2f, 0f))
+        }
+    }
+
+    /**
+     * Keeps every domino's shadow under it: on the ground it was stood on while it stands
+     * there, and on whatever real surface is below it once it moves.
+     */
+    private fun followShadows() {
+        if (!shadowsShown) return
+        val right = Vector3(1f, 0f, 0f)
+        val up = Vector3(0f, 1f, 0f)
+        val forward = Vector3(0f, 0f, 1f)
+        for (i in dominoes.indices) {
+            val domino = dominoes[i]
+            val face = faces[i]
+            if (!domino.enabled) {
+                face.shadow.hide()
+                continue
+            }
+            val transform = domino.components[TransformComponent::class.java] ?: continue
+            val p = transform.position
+            val q = transform.quaternion
+            if (!face.moved(p.x, p.y, p.z, q.x, q.y, q.z, q.w)) continue
+            val placed = standing[i].pose.base
+            val ground =
+                if (Vec3(p.x, 0f, p.z).horizontalDistanceTo(placed) < UNTOUCHED_SHIFT && q.rotateVector(up).y >= UNTOUCHED_TILT) {
+                    placed.y
+                } else {
+                    surfaceBelow(p.x, p.z, p.y + DominoSpec.HEIGHT / 2f)?.point?.y
+                }
+            if (ground == null) {
+                face.shadow.hide()
+                continue
+            }
+            val patch =
+                ShadowPatch.under(
+                    p.toVec3(),
+                    q.rotateVector(right).toVec3(),
+                    q.rotateVector(up).toVec3(),
+                    q.rotateVector(forward).toVec3(),
+                    DominoSpec.WIDTH / 2f,
+                    DominoSpec.HEIGHT / 2f,
+                    DominoSpec.THICKNESS / 2f,
+                    ground,
+                )
+            face.shadow.place(patch, face.grown)
+        }
+    }
+
+    /** Shows or hides every shadow, to compare. */
+    fun showShadows(shown: Boolean) {
+        shadowsShown = shown
+        faces.forEach {
+            it.shadowFor.fill(Float.NaN)
+            if (!shown) it.shadow.hide()
+        }
+        bellShadow?.let { shadow -> if (shown) bellPatch?.let { shadow.place(it) } else shadow.hide() }
+        Log.i(TAG, "shadows ${if (shown) "on" else "off"}")
     }
 
     /** An invisible, static, level slab with its top at the domino's base. */
@@ -1247,11 +1458,15 @@ class ToppleWorld {
     }
 
     private fun clearPieces() {
-        dominoes.forEach { it.destroy() }
-        dominoes.clear()
-        pads.forEach { it?.destroy() }
-        pads.clear()
-        standing.clear()
+        for (i in dominoes.lastIndex downTo 0) removeDomino(i)
+        dealt = 0
+    }
+
+    private fun removeDomino(index: Int) {
+        dominoes.removeAt(index).destroy()
+        pads.removeAt(index)?.destroy()
+        standing.removeAt(index)
+        faces.removeAt(index).shadow.remove()
     }
 
     /**
@@ -1393,6 +1608,24 @@ class ToppleWorld {
         /** How much and for how long the bell swells when it rings. */
         const val BELL_SWELL = 0.3f
         const val BELL_SWELL_SECONDS = 0.45f
+
+        /**
+         * Dominoes stood up per second while a line rises (a wave running along it at 6 m/s),
+         * and the most time spent on that in one frame (a domino takes about a millisecond and
+         * a half in the emulator).
+         */
+        const val STAND_UP_RATE = 120f
+        const val FRAME_BUDGET_NANOS = 5_000_000L
+
+        /** How long one domino takes to rise, in seconds, and how far past full height it goes, roughly. */
+        const val RISE_SECONDS = 0.16f
+        const val RISE_OVERSHOOT = 1.7f
+
+        /** Movement smaller than this, in metres (or quaternion parts), leaves a shadow where it is. */
+        const val SHADOW_STILL = 0.0005f
+
+        val RIGHT = Vec3(1f, 0f, 0f)
+        val FORWARD = Vec3(0f, 0f, 1f)
 
         const val PUSH_SPEED = 0.25f // m/s
         const val PUSH_SPIN = 6f // rad/s
