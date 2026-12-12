@@ -16,6 +16,9 @@ class RunPlan {
 
     private val steps = ArrayList<Step>()
 
+    /** How many steps at the start were set by a challenge. The player cannot take those back. */
+    private var given = 0
+
     /** Every point of every stroke, in order. Each one lies on a real surface. */
     val waypoints: List<Vec3>
         get() = steps.filterIsInstance<Stroke>().flatMap { it.points }
@@ -30,9 +33,9 @@ class RunPlan {
     val isEmpty: Boolean
         get() = steps.isEmpty()
 
-    /** How many steps the player can still undo. */
+    /** How many steps the player can still undo: their own, not the ones a challenge set. */
     val stepCount: Int
-        get() = steps.size
+        get() = steps.size - given
 
     /**
      * Adds a single spot. A spot that almost coincides with the end of the line is ignored,
@@ -72,15 +75,30 @@ class RunPlan {
         steps.add(Bell(at))
     }
 
-    /** Takes back the most recent step. @return true when there was one to take back. */
+    /**
+     * Makes everything placed so far part of a challenge: its start and its bell. From here on
+     * [undo] and [clear] only take back what the player adds.
+     */
+    fun keepAsGiven() {
+        given = steps.size
+    }
+
+    /** Takes back the player's most recent step. @return true when there was one to take back. */
     fun undo(): Boolean {
-        if (steps.isEmpty()) return false
+        if (steps.size <= given) return false
         steps.removeAt(steps.lastIndex)
         return true
     }
 
+    /** Takes back everything the player added. What a challenge set stays. */
     fun clear() {
+        while (steps.size > given) steps.removeAt(steps.lastIndex)
+    }
+
+    /** Empties the plan altogether, a challenge's own steps included. */
+    fun clearAll() {
         steps.clear()
+        given = 0
     }
 
     /**

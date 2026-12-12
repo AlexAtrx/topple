@@ -215,4 +215,42 @@ class RunPlanTest {
         assertEquals(null, plan.bell)
         assertTrue(plan.isEmpty)
     }
+
+    @Test
+    fun whatAChallengeSetCannotBeTakenBack() {
+        val plan = RunPlan()
+        plan.add(Vec3(0f, 0f, 0f))
+        plan.placeBell(Vec3(2f, 0f, 0f))
+        plan.keepAsGiven()
+        assertEquals(0, plan.stepCount)
+        assertFalse(plan.undo())
+
+        plan.add(Vec3(1f, 0f, 0f))
+        plan.add(Vec3(1.5f, 0f, 0f))
+        assertEquals(2, plan.stepCount)
+
+        assertTrue(plan.undo())
+        assertEquals(2, plan.waypoints.size)
+
+        plan.clear()
+        assertEquals(listOf(Vec3(0f, 0f, 0f)), plan.waypoints)
+        assertEquals(Vec3(2f, 0f, 0f), plan.bell)
+        assertEquals(0, plan.stepCount)
+    }
+
+    @Test
+    fun clearingAllEndsTheChallengeToo() {
+        val plan = RunPlan()
+        plan.add(Vec3(0f, 0f, 0f))
+        plan.placeBell(Vec3(2f, 0f, 0f))
+        plan.keepAsGiven()
+        plan.add(Vec3(1f, 0f, 0f))
+
+        plan.clearAll()
+
+        assertTrue(plan.isEmpty)
+        assertEquals(null, plan.bell)
+        plan.add(Vec3(0f, 0f, 0f))
+        assertTrue("after a challenge has ended, steps can be taken back again", plan.undo())
+    }
 }

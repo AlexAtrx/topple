@@ -47,7 +47,7 @@ case "$cmd" in
   drag)    pico-cli emulator input drag "$1" --source eye_hand >/dev/null ;;
   aims)    # prints "name x y" for the text and each button of the panel: where a tap must aim to pinch it
     adb logcat -c; "$0" dbg aims; sleep 0.6
-    adb logcat -d -s Topple.Stage:I | sed -n -E 's/.*Topple.Stage: aim ([A-Za-z]+) ([-0-9.E]+) ([-0-9.E]+)$/\1 \2 \3/p' ;;
+    adb logcat -d -s Topple.Stage:I | sed -n -E 's/.*Topple.Stage: aim ([A-Za-z]+)[A-Za-z ]* ([-0-9.E]+) ([-0-9.E]+)$/\1 \2 \3/p' ;;
   aim)     # prints the tap coordinates "x y" that send a pinch to the room point "x,y,z"
     adb logcat -c; "$0" dbg aim "$1"; sleep 0.5
     adb logcat -d -s Topple.Stage:I | sed -n -E 's/.*Topple.Stage: aim point ([-0-9.E]+) ([-0-9.E]+)$/\1 \2/p' | tail -1 ;;
@@ -69,7 +69,7 @@ case "$cmd" in
       in_view "$x" "$y" || { echo "  try $try: button $1 is outside the emulator's view"; sleep 1.5; continue; }
       adb logcat -c
       "$0" tap "$x" "$y"; sleep 0.9
-      if adb logcat -d -s Topple.Panel:I | grep -q "button $1 pressed"; then
+      if adb logcat -d -s Topple.Panel:I | grep -q "button $1[A-Za-z ]* pressed"; then
         echo "pressed $1 (try $try)$(adb logcat -d -s Topple.Panel:I | grep -q 'through something real' && echo ' through something real')"
         sleep 0.4
         "$0" park >/dev/null || true # so that a later tap on the room does not press the button again

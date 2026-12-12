@@ -33,12 +33,17 @@ import com.pico.spatial.core.lifecycle.Cancellable
 import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Vector3
+import com.toppleroom.app.core.Challenge
 import com.toppleroom.app.core.DominoDrop
 import com.toppleroom.app.core.DominoPath
 import com.toppleroom.app.core.DominoPose
 import com.toppleroom.app.core.DominoSpec
+import com.toppleroom.app.core.Ground
+import com.toppleroom.app.core.LevelSurface
 import com.toppleroom.app.core.Palette
+import com.toppleroom.app.core.RoomProbe
 import com.toppleroom.app.core.RunPlan
+import com.toppleroom.app.core.SurfaceKind
 import com.toppleroom.app.core.Vec3
 import kotlin.math.cos
 import kotlin.math.PI
@@ -80,6 +85,7 @@ class ToppleWorld {
     private val markersRoot = Entity().apply { setName("Markers") }
 
     val room = RoomColliders(roomRoot)
+    internal val surfaces = RoomSurfaces(root)
 
     private val plan = RunPlan()
 
@@ -154,6 +160,10 @@ class ToppleWorld {
     val undoCount: Int
         get() = plan.stepCount
 
+    /** The challenge being played, or null in free play. */
+    var challenge: Challenge? = null
+        private set
+
     /** True while nothing has been set in motion: every piece stands where it was put. */
     val isBuilding: Boolean
         get() = phase == RunPhase.EMPTY || phase == RunPhase.READY
@@ -183,7 +193,10 @@ class ToppleWorld {
      * per-frame bookkeeping, and room scanning once the player has allowed it.
      */
     fun attach(scanRoom: Boolean) {
-        if (scanRoom) room.start()
+        if (scanRoom) {
+            room.start()
+            surfaces.start()
+        }
         if (updates == null) {
             updates = root.scene?.subscribe(SceneEvents.Update::class.java) { tick(it.deltaTime) }
         }
@@ -199,6 +212,7 @@ class ToppleWorld {
         hits = null
         clacks.dispose()
         room.stop()
+        surfaces.stop()
         clearPieces()
         removeBell()
         runCatching { bellSound?.close() }
@@ -281,7 +295,7 @@ class ToppleWorld {
      * @return true when the bell was placed.
      */
     fun placeBell(point: Vec3): Boolean {
-        if (!canEdit) return false
+        if (!canEdit || challenge != null) return false
         val snapped = surfaceBelow(point.x, point.z, point.y + RunPlan.DROP_CLEARANCE)
         if (snapped == null || snapped.normal.y < MIN_FLATNESS) {
             Log.i(TAG, "bell rejected: no flat surface under $point")
@@ -293,6 +307,69 @@ class ToppleWorld {
         Log.i(TAG, "bell at ${snapped.point}")
         return true
     }
+
+    /**
+     * Sets up [task]: clears what was built, stands the first spot of the line at its start and
+     * the bell at its end. The player builds the run between them; Undo and Clear leave these
+     * two alone.
+     *
+     * @return true when both places turned out to be usable.
+     */
+    fun startChallenge(task: Challenge): Boolean {
+        if (!canEdit) return false
+        val start = surfaceBelow(task.start.x, task.start.z, task.start.y + RunPlan.DROP_CLEARANCE)
+        val bell = surfaceBelow(task.bell.x, task.bell.z, task.bell.y + RunPlan.DROP_CLEARANCE)
+        if (start == null || bell == null || start.normal.y < MIN_FLATNESS || bell.normal.y < MIN_FLATNESS) {
+            Log.i(TAG, "challenge rejected: no flat surface at its start or its bell")
+            return false
+        }
+        plan.clearAll()
+        plan.add(start.point)
+        plan.placeBell(bell.point)
+        plan.keepAsGiven()
+        challenge = task
+        standAgainAfterARun()
+        rebuild()
+        Log.i(TAG, "challenge: ${task.title}, start ${start.point}, bell ${bell.point}")
+        return true
+    }
+
+    /** Ends the challenge and leaves an empty room to play in freely. */
+    fun leaveChallenge() {
+        if (!canEdit) return
+        plan.clearAll()
+        challenge = null
+        standAgainAfterARun()
+        rebuild()
+        Log.i(TAG, "free play")
+    }
+
+    /** The level surfaces the headset has recognised that something could stand on. */
+    fun levelSurfaces(): List<LevelSurface> =
+        surfaces.all.mapNotNull { plane ->
+            val kind = SurfaceKind.of(plane.label) ?: return@mapNotNull null
+            val heights = plane.outline.map { it.y }
+            val level = heights.isNotEmpty() && heights.max() - heights.min() < LEVEL_SPAN
+            if (level && plane.outline.size >= 3) LevelSurface(kind, plane.outline) else null
+        }
+
+    /**
+     * The scan of the room as the challenge maker wants it. Whether a domino could stand
+     * somewhere is answered by the same test that is used when one is stood up, so a challenge
+     * never leads through a place where the game itself would leave a gap.
+     */
+    fun probe(): RoomProbe =
+        object : RoomProbe {
+            override fun below(x: Float, z: Float, fromHeight: Float): Ground? =
+                surfaceBelow(x, z, fromHeight)?.let { Ground(it.point.y, it.normal.y >= MIN_FLATNESS) }
+
+            override fun standsAt(x: Float, z: Float, height: Float, yawDegrees: Float): Boolean {
+                val footing = footingAt(x, z, yawDegrees, height + RunPlan.DROP_CLEARANCE) ?: return false
+                return kotlin.math.abs(footing.pose.base.y - height) <= STANDS_AT_HEIGHT
+            }
+
+            override fun isOpen(from: Vec3, to: Vec3): Boolean = roomDistance(from, to) == null
+        }
 
     /**
      * The spot on a real surface that [through] covers when seen from [eye], or null when the
@@ -937,7 +1014,16 @@ class ToppleWorld {
         clearMarkers()
         val points = plan.waypoints
         if (points.isEmpty()) return
-        addMarker(points.first(), Color4(0.25f, 1f, 0.55f, 1f))
+        val green = Color4(0.25f, 1f, 0.55f, 1f)
+        val start = points.first()
+        if (challenge != null) {
+            // The start of a challenge has to be found from across the room: a wide disc, and a
+            // beacon floating above it.
+            markers.add(pillar(START_DISC_RADIUS, MARKER_HEIGHT, Vec3(start.x, start.y + MARKER_HEIGHT / 2f + 0.001f, start.z), green))
+            markers.add(pillar(STOP_BEACON_RADIUS, STOP_BEACON_HEIGHT, Vec3(start.x, start.y + STOP_BEACON_LIFT, start.z), green))
+        } else {
+            addMarker(start, green)
+        }
         if (points.size > 1) addMarker(points.last(), Color4(1f, 1f, 1f, 1f))
     }
 
@@ -957,6 +1043,12 @@ class ToppleWorld {
     private companion object {
         const val TAG = "Topple.World"
         const val DOMINO_PREFIX = "domino_"
+
+        /** A domino that would stand this far above or below the surface asked about is not on it. */
+        const val STANDS_AT_HEIGHT = 0.03f
+
+        /** A recognised surface whose corners differ in height by less than this, in metres, is level. */
+        const val LEVEL_SPAN = 0.03f
 
         /** Height the downward probe starts from by default; above head height, below most ceilings. */
         const val PROBE_HEIGHT = 2.4f
@@ -992,6 +1084,9 @@ class ToppleWorld {
         const val PREVIEW_RADIUS = 0.012f
         const val MARKER_RADIUS = 0.022f
         const val MARKER_HEIGHT = 0.004f
+
+        /** The disc under the first domino of a challenge. */
+        const val START_DISC_RADIUS = 0.05f
 
         /** The mark where a run stopped: a disc wider than a domino, and a beacon floating above it. */
         const val STOP_DISC_RADIUS = 0.055f

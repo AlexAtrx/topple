@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # checks with real pinches that the control panel can be pressed wherever the player is.
 # the app must be running (tools/dev.sh run). moves the emulator camera and puts it back.
-# usage: tools/panel-check.sh [here|bell|still|turned|moved|steppedback|through|all]
+# usage: tools/panel-check.sh [here|bell|challenge|still|turned|moved|steppedback|through|all]
 set -uo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck disable=SC1090
@@ -40,7 +40,7 @@ buttons() { # presses all four buttons and checks what each one did
   expect "pinch on Undo takes back a spot" "$($D press Undo; $D state)" "state EMPTY"
   line
   expect "pinch on Go starts the run" "$($D press Go; sleep 3; world)" "settled: [0-9]+ of [0-9]+ fell"
-  expect "pinch on Reset stands them up again" "$($D press Reset; $D state)" "state READY: all [0-9]+ standing as placed"
+  expect "pinch on Reset stands them up again" "$($D press Reset; $D state)" "state READY.*all [0-9]+ standing as placed"
   expect "pinch on Go runs it again" "$($D press Go; sleep 3; world)" "settled: [0-9]+ of [0-9]+ fell"
   expect "pinch on Clear right after a run removes everything" "$($D press Clear; $D state)" "state EMPTY"
 }
@@ -59,6 +59,17 @@ bell() { # the Bell button, then a pinch on a flat spot in view, must stand the 
   expect "pinch on Bell, then on the floor, stands the bell there" "$(adb logcat -d -s Topple.World:I)" "bell at"
   $D park >/dev/null
   $D dbg clear
+}
+
+challenge() { # the Challenge button sets one up, Next challenge another, Free play ends it
+  echo "starting and leaving a challenge by hand"
+  $D dbg reset; $D dbg freeplay; sleep 0.4
+  first="$({ $D press Challenge; $D state; } | tr '\n' ' ')"
+  expect "pinch on Challenge sets up a challenge" "$first" "pressed Challenge.*challenge "
+  expect "its start and bell cannot be cleared away" "$($D dbg clear; sleep 0.5; $D state)" ", challenge "
+  second="$({ $D press Challenge; $D state; } | tr '\n' ' ')"
+  expect "pinch on it again deals another" "$([ "${second##*, challenge }" != "${first##*, challenge }" ] && echo different || echo "same: $second")" "different"
+  expect "pinch on Free play ends it" "$({ $D press Free; $D state; } | tr '\n' ' ')" "pressed Free.*free play"
 }
 
 here() { echo "from where the camera is now"; buttons; }
@@ -123,8 +134,9 @@ case "${1:-all}" in
   through) through ;;
   bell) bell ;;
   steppedback) steppedback ;;
+  challenge) challenge ;;
   still) still ;;
-  all) here; bell; still; turned; moved; steppedback; through ;;
+  all) here; bell; challenge; still; turned; moved; steppedback; through ;;
   *) sed -n '2,4p' "$0"; exit 1 ;;
 esac
 [ "$failed" = 0 ] && echo "panel check passed" || { echo "panel check FAILED"; exit 1; }

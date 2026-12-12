@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pico.spatial.ui.design.Button
+import com.pico.spatial.ui.design.ButtonColors
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.Text
 import com.toppleroom.app.core.PanelParts
@@ -34,11 +35,13 @@ internal object PanelButtons {
     const val UNDO = "Undo"
     const val CLEAR = "Clear"
     const val BELL = "Bell"
+    const val CHALLENGE = "Challenge"
+    const val FREE_PLAY = "Free play"
 
     /** The line of text above the buttons. Not a button: a safe place to rest a test's gaze. */
     const val STATUS = "status"
 
-    val ALL = setOf(GO, RESET, UNDO, CLEAR, BELL)
+    val ALL = setOf(GO, RESET, UNDO, CLEAR, BELL, CHALLENGE, FREE_PLAY)
 }
 
 /**
@@ -47,6 +50,8 @@ internal object PanelButtons {
  *
  * @param enabled the buttons that can be pressed right now.
  * @param placingBell true while the next pinch on the room stands the bell there.
+ * @param inChallenge true while a challenge is being played, which changes what the second row
+ *   offers.
  * @param parts filled in with where everything ended up, so that a pinch can be matched to a
  *   button from outside and scripted tests know where to aim.
  * @param onSized told the panel's size in pixels whenever it changes.
@@ -58,6 +63,7 @@ internal fun ControlPanel(
     status: String,
     enabled: Set<String>,
     placingBell: Boolean,
+    inChallenge: Boolean,
     parts: PanelParts,
     onSized: (IntSize) -> Unit,
     onPinch: (Boolean) -> Unit,
@@ -95,24 +101,49 @@ internal fun ControlPanel(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             for (label in listOf(PanelButtons.GO, PanelButtons.RESET, PanelButtons.UNDO, PanelButtons.CLEAR)) {
-                Box(Modifier.recordedAs(parts, label)) {
-                    Button(onClick = { onPress(label) }, enabled = label in enabled) {
-                        Text(label, fontSize = 24.sp)
-                    }
-                }
+                PanelButton(label, label, label in enabled, parts, onPress)
             }
-            Box(Modifier.recordedAs(parts, PanelButtons.BELL)) {
-                Button(
-                    onClick = { onPress(PanelButtons.BELL) },
-                    enabled = PanelButtons.BELL in enabled,
-                    // Lit up while the next pinch will stand the bell.
-                    colors =
-                        if (placingBell) ButtonDefaults.buttonColors(Color(0xFFFFC233), Color(0xFF1A1405))
-                        else ButtonDefaults.buttonColors(),
-                ) {
-                    Text(PanelButtons.BELL, fontSize = 24.sp)
-                }
+        }
+        // What to build toward: a bell of the player's own, or a challenge set by the room.
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            PanelButton(
+                PanelButtons.BELL,
+                PanelButtons.BELL,
+                PanelButtons.BELL in enabled,
+                parts,
+                onPress,
+                // Lit up while the next pinch will stand the bell.
+                colors =
+                    if (placingBell) ButtonDefaults.buttonColors(Color(0xFFFFC233), Color(0xFF1A1405))
+                    else ButtonDefaults.buttonColors(),
+            )
+            PanelButton(
+                PanelButtons.CHALLENGE,
+                if (inChallenge) "Next challenge" else PanelButtons.CHALLENGE,
+                PanelButtons.CHALLENGE in enabled,
+                parts,
+                onPress,
+            )
+            if (inChallenge) {
+                PanelButton(PanelButtons.FREE_PLAY, PanelButtons.FREE_PLAY, PanelButtons.FREE_PLAY in enabled, parts, onPress)
             }
+        }
+    }
+}
+
+/** One button. [name] is what it is called in code and tests; [label] is what it says. */
+@Composable
+private fun PanelButton(
+    name: String,
+    label: String,
+    enabled: Boolean,
+    parts: PanelParts,
+    onPress: (String) -> Unit,
+    colors: ButtonColors = ButtonDefaults.buttonColors(),
+) {
+    Box(Modifier.recordedAs(parts, name)) {
+        Button(onClick = { onPress(name) }, enabled = enabled, colors = colors) {
+            Text(label, fontSize = 24.sp)
         }
     }
 }

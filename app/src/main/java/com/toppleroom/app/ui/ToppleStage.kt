@@ -29,6 +29,8 @@ import com.pico.spatial.ui.foundation.gesture.TargetEntity
 import com.pico.spatial.ui.foundation.gesture.detectSpatialPointerEvent
 import com.pico.spatial.ui.platform.LengthUnit
 import com.pico.spatial.ui.platform.LocalPhysicalLengthConverter
+import com.toppleroom.app.core.Challenge
+import com.toppleroom.app.core.Challenges
 import com.toppleroom.app.core.PanelParts
 import com.toppleroom.app.core.PanelSize
 import com.toppleroom.app.core.RoomSight
@@ -51,6 +53,7 @@ private const val TAG = "Topple.Stage"
 private const val SPATIAL_DATA = "com.picovr.permission.SPATIAL_DATA"
 private const val PANEL_ID = "controls"
 private const val PANEL_TAG = "Topple.Panel"
+private const val NOTICE_MILLIS = 5000L
 
 /** The whole experience: the room-sized play space plus a floating control panel. */
 @Composable
@@ -74,6 +77,11 @@ fun ToppleStage() {
     val placingBell = remember { mutableStateOf(false) }
     // The buttons that can be pressed right now, kept in step with the world a few times a second.
     var enabled by remember { mutableStateOf(emptySet<String>()) }
+    val deck = remember { ChallengeDeck() }
+    var inChallenge by remember { mutableStateOf(false) }
+    // Something to tell the player once, shown in place of the usual line until the time given.
+    val notice = remember { arrayOfNulls<String>(1) }
+    val noticeUntil = remember { longArrayOf(0L) }
 
     // The one place a button's press is acted on, whether the pinch reached the button itself or
     // was caught by something real in front of the panel and matched to the button afterwards.
@@ -86,6 +94,15 @@ fun ToppleStage() {
                 PanelButtons.UNDO -> world.undo()
                 PanelButtons.CLEAR -> world.clear()
                 PanelButtons.BELL -> placingBell.value = !placingBell.value
+                PanelButtons.CHALLENGE -> {
+                    placingBell.value = false
+                    val view = viewpoint(headTracker, world)
+                    if (view == null || !deck.deal(world, view)) {
+                        notice[0] = "No clear spot for a challenge from here. Step into the open and try again."
+                        noticeUntil[0] = System.currentTimeMillis() + NOTICE_MILLIS
+                    }
+                }
+                PanelButtons.FREE_PLAY -> world.leaveChallenge()
             }
         }
     }
@@ -115,6 +132,17 @@ fun ToppleStage() {
                     "spot" -> parsePoint(argument)?.let { world.addWaypoint(it) }
                     "curve" -> parsePoints(argument)?.let { world.addStroke(it) }
                     "bell" -> parsePoint(argument)?.let { world.placeBell(it) }
+                    "challenge" -> press(PanelButtons.CHALLENGE, false)
+                    "freeplay" -> press(PanelButtons.FREE_PLAY, false)
+                    // Every challenge this room offers from where the player is, without starting one.
+                    "challenges" ->
+                        viewpoint(headTracker, world)?.let { view ->
+                            val made = Challenges.make(world.levelSurfaces(), view, world.probe())
+                            Log.i(TAG, "challenges: ${made.size} from ${world.levelSurfaces().size} level surfaces")
+                            made.forEachIndexed { i, task ->
+                                Log.i(TAG, "challenge option ${i + 1}: ${task.title}, start ${task.start}, bell ${task.bell}")
+                            }
+                        }
                     "probe" ->
                         parsePoint(argument)?.let {
                             Log.i(TAG, "probe from $it: ${world.surfaceBelow(it.x, it.z, it.y)}")
@@ -134,7 +162,25 @@ fun ToppleStage() {
                             val aim = viewpoint(headTracker, world)?.let { EmulatorTaps.toward(point, it) }
                             Log.i(TAG, if (aim == null) "aim point behind" else "aim point ${aim.first} ${aim.second}")
                         }
-                    "state" -> Log.i(TAG, "state ${world.phase}: ${world.describeDisturbed()}")
+                    // What the headset recognised in the room: every surface with its label and size.
+                    "surfaces" ->
+                        for (plane in world.surfaces.all.sortedBy { it.centre.y }) {
+                            val xs = plane.outline.map { it.x }
+                            val ys = plane.outline.map { it.y }
+                            val zs = plane.outline.map { it.z }
+                            val below = world.surfaceBelow(plane.centre.x, plane.centre.z, plane.centre.y + 0.1f)
+                            Log.i(
+                                TAG,
+                                "surface ${plane.label} up=${plane.facesUp} centre=${plane.centre} " +
+                                    "spans x ${xs.minOrNull()}..${xs.maxOrNull()} y ${ys.minOrNull()}..${ys.maxOrNull()} " +
+                                    "z ${zs.minOrNull()}..${zs.maxOrNull()} corners=${plane.outline.size} " +
+                                    "scanBelowCentre=${below?.point?.y} flat=${below?.normal?.y}",
+                            )
+                        }
+                    "state" -> {
+                        val mode = world.challenge?.let { "challenge ${it.title} to ${it.bell}" } ?: "free play"
+                        Log.i(TAG, "state ${world.phase}, $mode: ${world.describeDisturbed()}")
+                    }
                     "flat" -> Log.i(TAG, "flat ${FlatAreaFinder.largestSquare(world)}")
                     "fit" ->
                         // "x,yaw,z": how a domino facing `yaw` would sit at (x, z)
@@ -171,8 +217,11 @@ fun ToppleStage() {
                 Log.i(TAG, "room ready: ${world.room.chunkCount} chunks")
             }
             enabled = enabledButtons(world)
+            inChallenge = world.challenge != null
             if (!world.canEdit) placingBell.value = false
-            status = statusLine(world, roomAllowed, placingBell.value)
+            status =
+                notice[0]?.takeIf { System.currentTimeMillis() < noticeUntil[0] }
+                    ?: statusLine(world, roomAllowed, placingBell.value, deck.number)
         }
     }
 
@@ -209,6 +258,7 @@ fun ToppleStage() {
                     status = status,
                     enabled = enabled,
                     placingBell = placingBell.value,
+                    inChallenge = inChallenge,
                     parts = panelParts,
                     onSized = { placer.size = PanelSize(it.width * metresPerPixel, it.height * metresPerPixel) },
                     onPinch = { held -> placer.pinch(held) },
@@ -230,7 +280,38 @@ private fun enabledButtons(world: ToppleWorld): Set<String> = buildSet {
         add(PanelButtons.UNDO)
         add(PanelButtons.CLEAR)
     }
-    if (world.canEdit) add(PanelButtons.BELL)
+    // In a challenge the bell is where the challenge put it.
+    if (world.canEdit && world.challenge == null) add(PanelButtons.BELL)
+    if (world.canEdit && world.room.chunkCount > 0) add(PanelButtons.CHALLENGE)
+    if (world.canEdit && world.challenge != null) add(PanelButtons.FREE_PLAY)
+}
+
+/**
+ * The challenges made for the room, dealt one at a time. When they run out, new ones are made
+ * from wherever the player is standing by then.
+ */
+private class ChallengeDeck {
+    private var made: List<Challenge> = emptyList()
+    private var next = 0
+
+    /** How many challenges have been dealt: the number of the one being played. */
+    var number = 0
+        private set
+
+    /** Starts the next challenge. @return false when the room offers none from where the player is. */
+    fun deal(world: ToppleWorld, view: Viewpoint): Boolean {
+        if (next >= made.size) {
+            made = Challenges.make(world.levelSurfaces(), view, world.probe())
+            next = 0
+        }
+        while (next < made.size) {
+            if (world.startChallenge(made[next++])) {
+                number++
+                return true
+            }
+        }
+        return false
+    }
 }
 
 /**
@@ -419,14 +500,17 @@ private fun logAims(view: Viewpoint?, placer: PanelPlacer, parts: PanelParts, ma
     if (mark) for ((u, v) in listOf(-1f to -1f, 1f to -1f, -1f to 1f, 1f to 1f)) world.previewPoint(frame.pointAt(u, v))
 }
 
-private fun statusLine(world: ToppleWorld, roomAllowed: Boolean, placingBell: Boolean): String {
+private fun statusLine(world: ToppleWorld, roomAllowed: Boolean, placingBell: Boolean, challengeNumber: Int): String {
     if (!roomAllowed) return "Topple needs permission to see your room's surfaces."
     if (world.room.chunkCount == 0) return "Looking at your room"
     if (placingBell) return "Pinch where the bell should stand."
     val pieces = world.pieceCount
+    val task = world.challenge
     return when (world.phase) {
         RunPhase.EMPTY ->
             when {
+                task != null ->
+                    "Challenge $challengeNumber: ${task.title}. Pinch or draw from the green spot to the bell."
                 world.hasBell && world.waypointCount == 0 ->
                     "The bell is set. Pinch or draw a line of dominoes that ends next to it."
                 world.waypointCount == 0 ->
@@ -434,18 +518,24 @@ private fun statusLine(world: ToppleWorld, roomAllowed: Boolean, placingBell: Bo
                 else -> "Now pinch another spot, or pinch and drag to draw from here."
             }
         RunPhase.READY ->
-            if (world.hasBell) "$pieces dominoes and a bell. Keep drawing, or press Go."
-            else "$pieces dominoes. Keep drawing to extend the line, or press Go."
+            when {
+                task != null -> "$pieces dominoes. Keep going to the bell, or press Go."
+                world.hasBell -> "$pieces dominoes and a bell. Keep drawing, or press Go."
+                else -> "$pieces dominoes. Keep drawing to extend the line, or press Go."
+            }
         RunPhase.RUNNING ->
             if (world.bellRangAfter != null) "The bell rang!" else "${world.fallenCount()} of $pieces down"
         RunPhase.SETTLED -> {
             val fallen = world.fallenCount()
             val rang = world.bellRangAfter
             when {
+                rang != null && task != null ->
+                    "Challenge $challengeNumber done: the bell rang after ${"%.1f".format(rang)} seconds, " +
+                        "$fallen dominoes in. Press Next challenge."
                 rang != null ->
                     "The bell rang after ${"%.1f".format(rang)} seconds, $fallen dominoes in. Reset to run it again."
                 world.hasBell && fallen == pieces ->
-                    "All $fallen fell, but nothing reached the bell. Undo, and end the line next to it."
+                    "All $fallen fell, but nothing reached the bell. Keep building toward it."
                 world.hasBell && world.stoppedAt != null ->
                     "$fallen of $pieces fell and the bell stayed silent. It stopped at the orange " +
                         "marker. Undo and draw a way around that spot."

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripted runs on a clear patch of floor. each prints the settled line.
-# usage: tools/scenarios.sh [corner|hairpin|zigzag|curve|cross|bell|bellmiss|bellmid|all]
+# usage: tools/scenarios.sh [corner|hairpin|zigzag|curve|cross|bell|bellmiss|bellmid|challenges|all]
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 D="$HERE/tools/dev.sh"
@@ -64,6 +64,27 @@ bellmid() {
   echo "  bellmid: $(adb logcat -d -s Topple.World:I | grep -E "bell rang|stopped at" | sed -E 's/.*Topple.World: //' | tr '\n' ' ' | cut -c1-170)"
 }
 
+# every challenge the room offers from where the camera is: a straight line of dominoes from
+# its start to its bell must ring the bell
+challenges() {
+  "$D" dbg reset; "$D" dbg freeplay; sleep 0.5
+  for n in 1 2 3 4 5 6; do
+    adb logcat -c
+    "$D" dbg challenge; sleep 1
+    line="$(adb logcat -d -s Topple.World:I | grep "challenge: " | tail -1)"
+    [ -n "$line" ] || { echo "  challenge $n: none offered"; break; }
+    title="$(sed -E 's/.*challenge: (.*), start Vec3.*/\1/' <<<"$line")"
+    start="$(sed -E 's/.*start Vec3\(x=([-0-9.E]+), y=([-0-9.E]+), z=([-0-9.E]+)\).*/\1,\2,\3/' <<<"$line")"
+    bell="$(sed -E 's/.*bell Vec3\(x=([-0-9.E]+), y=([-0-9.E]+), z=([-0-9.E]+)\).*/\1,\2,\3/' <<<"$line")"
+    [ "${seen:-}" = "$start $bell" ] && break # the deck has come round again
+    [ "$n" = 1 ] && seen="$start $bell"
+    "$D" dbg curve "$start;$bell"
+    run "challenge $n, $title"
+    echo "  challenge $n, $title: $(adb logcat -d -s Topple.World:I | grep -E "bell rang|stopped at" | sed -E 's/.*Topple.World: //' | tr '\n' ' ' | cut -c1-150)"
+  done
+  "$D" dbg reset; "$D" dbg freeplay
+}
+
 # a line that crosses itself. nothing may fall before go; the run may stop at the crossing,
 # and then the app must say where
 cross()   {
@@ -72,7 +93,7 @@ cross()   {
 }
 
 case "${1:-all}" in
-  corner|hairpin|zigzag|curve|cross|bell|bellmiss|bellmid) "$1" ;;
-  all) corner; hairpin; zigzag; curve; cross; bell; bellmiss; bellmid ;;
+  corner|hairpin|zigzag|curve|cross|bell|bellmiss|bellmid|challenges) "$1" ;;
+  all) corner; hairpin; zigzag; curve; cross; bell; bellmiss; bellmid; challenges ;;
   *) sed -n '2,3p' "$0" ;;
 esac
