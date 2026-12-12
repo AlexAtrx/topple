@@ -64,8 +64,9 @@ bellmid() {
   echo "  bellmid: $(adb logcat -d -s Topple.World:I | grep -E "bell rang|stopped at" | sed -E 's/.*Topple.World: //' | tr '\n' ' ' | cut -c1-170)"
 }
 
-# every challenge the room offers from where the camera is: a straight line of dominoes from
-# its start to its bell must ring the bell
+# every challenge the room offers from where the camera is: a line of dominoes from its start
+# to its bell, by its corner where it has one, must ring the bell and leave none standing
+# (2 of 3 stars: the third is for a longer run than the shortest)
 challenges() {
   "$D" dbg reset; "$D" dbg freeplay; sleep 0.5
   for n in 1 2 3 4 5 6; do
@@ -78,9 +79,10 @@ challenges() {
     bell="$(sed -E 's/.*bell Vec3\(x=([-0-9.E]+), y=([-0-9.E]+), z=([-0-9.E]+)\).*/\1,\2,\3/' <<<"$line")"
     [ "${seen:-}" = "$start $bell" ] && break # the deck has come round again
     [ "$n" = 1 ] && seen="$start $bell"
-    "$D" dbg curve "$start;$bell"
+    via="$(sed -E 's/.*via \[([^]]*)\].*/\1/' <<<"$line")"
+    "$D" dbg curve "$start;${via:+$via;}$bell"
     run "challenge $n, $title"
-    echo "  challenge $n, $title: $(adb logcat -d -s Topple.World:I | grep -E "bell rang|stopped at" | sed -E 's/.*Topple.World: //' | tr '\n' ' ' | cut -c1-150)"
+    echo "  challenge $n, $title: $(adb logcat -d -s Topple.World:I | grep -E "bell rang|stopped at|challenge stars" | sed -E 's/.*Topple.World: //' | tr '\n' ' ' | cut -c1-210)"
   done
   "$D" dbg reset; "$D" dbg freeplay
 }

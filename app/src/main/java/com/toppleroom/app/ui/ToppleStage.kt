@@ -35,6 +35,7 @@ import com.toppleroom.app.core.PanelParts
 import com.toppleroom.app.core.PanelSize
 import com.toppleroom.app.core.RoomSight
 import com.toppleroom.app.core.RunPlan
+import com.toppleroom.app.core.Stars
 import com.toppleroom.app.core.Vec3
 import com.toppleroom.app.core.Viewpoint
 import com.toppleroom.app.debug.DebugCommands
@@ -107,6 +108,8 @@ fun ToppleStage() {
         }
     }
     var status by remember { mutableStateOf("Looking at your room") }
+    // The stars of a finished challenge, or null when there is nothing to score.
+    var stars by remember { mutableStateOf<Int?>(null) }
     var roomAllowed by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, SPATIAL_DATA) ==
@@ -222,6 +225,7 @@ fun ToppleStage() {
             status =
                 notice[0]?.takeIf { System.currentTimeMillis() < noticeUntil[0] }
                     ?: statusLine(world, roomAllowed, placingBell.value, deck.number)
+            stars = world.challengeStars()?.first?.takeIf { world.bellRangAfter != null }
         }
     }
 
@@ -256,6 +260,7 @@ fun ToppleStage() {
             AttachmentPanel(PANEL_ID) {
                 ControlPanel(
                     status = status,
+                    stars = stars,
                     enabled = enabled,
                     placingBell = placingBell.value,
                     inChallenge = inChallenge,
@@ -529,9 +534,20 @@ private fun statusLine(world: ToppleWorld, roomAllowed: Boolean, placingBell: Bo
             val fallen = world.fallenCount()
             val rang = world.bellRangAfter
             when {
-                rang != null && task != null ->
-                    "Challenge $challengeNumber done: the bell rang after ${"%.1f".format(rang)} seconds, " +
-                        "$fallen dominoes in. Press Next challenge."
+                rang != null && task != null -> {
+                    // The stars themselves are drawn large beside this line.
+                    val (stars, showy) = world.challengeStars() ?: (1 to 0)
+                    val took = "${world.reachedCount()} dominoes in ${"%.1f".format(rang)} seconds"
+                    when (stars) {
+                        Stars.MOST -> "Challenge $challengeNumber done: $took. Press Next challenge."
+                        2 -> "Challenge $challengeNumber done: $took. $showy or more for the third star."
+                        else -> {
+                            val left = world.untouchedCount()
+                            "The bell rang, but " + (if (left == 1) "1 domino was" else "$left dominoes were") +
+                                " left standing. Tidy the line for a second star."
+                        }
+                    }
+                }
                 rang != null ->
                     "The bell rang after ${"%.1f".format(rang)} seconds, $fallen dominoes in. Reset to run it again."
                 world.hasBell && fallen == pieces ->

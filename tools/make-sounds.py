@@ -77,8 +77,26 @@ def clack(seed, pitch=1.0, seconds=0.14):
     return samples
 
 
+def fanfare(seconds=1.6):
+    """Four rising notes with a bell-like ring, for a challenge done: a chord climbing to its octave."""
+    notes = [(784.0, 0.00), (988.0, 0.12), (1175.0, 0.24), (1568.0, 0.38)]  # G5 B5 D6 G6
+    samples = []
+    for i in range(int(seconds * RATE)):
+        t = i / RATE
+        value = 0.0
+        for pitch, begins in notes:
+            since = t - begins
+            if since < 0:
+                continue
+            loud = math.exp(-since / 0.45) * min(1.0, since / 0.004)
+            value += loud * (math.sin(2 * math.pi * pitch * since) + 0.35 * math.sin(2 * math.pi * pitch * 2.0 * since) + 0.15 * math.sin(2 * math.pi * pitch * 3.01 * since))
+        samples.append(value)
+    return samples
+
+
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     write("bell.wav", bell(), push=1.6)
+    write("win.wav", fanfare(), push=1.4)
     for n, pitch in enumerate((0.92, 1.0, 1.09), start=1):
         write(f"clack{n}.wav", clack(seed=n, pitch=pitch), push=2.5)

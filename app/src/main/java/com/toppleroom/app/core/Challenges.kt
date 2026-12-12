@@ -1,6 +1,7 @@
 package com.toppleroom.app.core
 
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -30,8 +31,12 @@ enum class SurfaceKind(val words: String) {
     }
 }
 
-/** A level surface the headset recognised: what it is, and its corners in order around it. */
-data class LevelSurface(val kind: SurfaceKind, val corners: List<Vec3>) {
+/**
+ * A level surface the headset recognised: what it is, and its corners in order around it.
+ *
+ * @property id the headset's own name for it, to find the same surface again later.
+ */
+data class LevelSurface(val kind: SurfaceKind, val corners: List<Vec3>, val id: String = "") {
     val centre: Vec3
         get() = corners.fold(Vec3.ZERO) { sum, corner -> sum + corner } * (1f / corners.size)
 
@@ -54,7 +59,7 @@ fun interface RoomProbe {
      * at the ground.
      */
     fun standsAt(x: Float, z: Float, height: Float, yawDegrees: Float): Boolean {
-        val ground = below(x, z, height + 0.2f) ?: return false
+        val ground = below(x, z, height + Challenges.CLEAR_ABOVE) ?: return false
         return ground.flat && abs(ground.height - height) <= 0.035f
     }
 
@@ -70,11 +75,61 @@ fun interface RoomProbe {
  *
  * @property startOn what the start stands on.
  * @property bellOn what the bell stands on.
+ * @property via the corners of one way that works, when the straight way does not. The player is
+ *   not shown these; they are how the maker knows the challenge can be done.
+ * @property surfaces the recognised surfaces it uses, by their ids, to light them up.
  */
-data class Challenge(val start: Vec3, val startOn: SurfaceKind, val bell: Vec3, val bellOn: SurfaceKind) {
+data class Challenge(
+    val start: Vec3,
+    val startOn: SurfaceKind,
+    val bell: Vec3,
+    val bellOn: SurfaceKind,
+    val via: List<Vec3> = emptyList(),
+    val surfaces: List<String> = emptyList(),
+) {
     /** The task in a few words, to finish a sentence that begins "Challenge 2: ...". */
     val title: String
-        get() = if (startOn == bellOn) "along ${startOn.words}" else "from ${startOn.words} down to ${bellOn.words}"
+        get() =
+            when {
+                startOn != bellOn -> "from ${startOn.words} down to ${bellOn.words}"
+                via.isNotEmpty() -> "around the corner on ${startOn.words}"
+                else -> "along ${startOn.words}"
+            }
+
+    /** How long the shortest run that works is, measured along the ground, in metres. */
+    val length: Float
+        get() = (listOf(start) + via + bell).zipWithNext { a, b -> a.horizontalDistanceTo(b) }.sum()
+}
+
+/**
+ * How well a challenge was done, in stars.
+ *
+ * One star for ringing the bell. A second for a tidy run, with no domino left standing where it
+ * was put. A third for a showy one: half as many dominoes again as the shortest run needs, which
+ * means curves and detours rather than the straight way.
+ */
+object Stars {
+    const val MOST = 3
+
+    /** How many dominoes the run has to take with it for the third star of [challenge]. */
+    fun showy(challenge: Challenge, spacing: Float = DominoSpec.SPACING): Int =
+        ceil(challenge.length / spacing * SHOWY).toInt()
+
+    /**
+     * @param rang true when the bell rang.
+     * @param untouched how many dominoes the run never got to.
+     * @param reached how many it did get to.
+     * @param showy how many it must get to for the third star.
+     */
+    fun earned(rang: Boolean, untouched: Int, reached: Int, showy: Int): Int =
+        when {
+            !rang -> 0
+            untouched > 0 -> 1
+            reached < showy -> 2
+            else -> MOST
+        }
+
+    private const val SHOWY = 1.5f
 }
 
 /**
@@ -101,6 +156,13 @@ object Challenges {
      */
     const val HIGHEST_START = 0.45f
 
+    /**
+     * How far above a place the room is looked down from, in metres, to be sure the place is not
+     * inside or underneath something. Looking down from just above the ground would start inside
+     * a sofa and see only the floor under it.
+     */
+    const val CLEAR_ABOVE = 1.0f
+
     /** How many challenges start on furniture, at most. */
     private const val FURNITURE_CHALLENGES = 3
 
@@ -111,6 +173,15 @@ object Challenges {
 
     /** How many steps to either side of a surface's edge are not expected to hold a domino. */
     private const val AT_THE_EDGE = 1
+
+    /** How far from the centre of the player's view a start or a bell may be, as a tangent (about 33 degrees). */
+    private const val IN_VIEW = 0.65f
+
+    /** The cosine of the sharpest turn a corner may ask for: a little past a right angle. */
+    private const val SHARPEST_TURN = -0.35f
+
+    /** How far inside a corner the rounded line passes, in metres. */
+    private const val CUT_INSIDE = 0.12f
 
     /**
      * @param surfaces the level surfaces the headset recognised.
@@ -124,16 +195,30 @@ object Challenges {
         val ahead = Vec3(player.forward.x, 0f, player.forward.z).normalized().let {
             if (it == Vec3.ZERO) Vec3(0f, 0f, -1f) else it
         }
+        val floorId = surfaces.firstOrNull { it.kind == SurfaceKind.FLOOR }?.id.orEmpty()
         val made = ArrayList<Challenge>()
-        alongTheFloor(player.position, ahead, floor, SHORT_RUN, room)?.let { made.add(it) }
-        alongTheFloor(player.position, ahead, floor, LONG_RUN, room)?.let { made.add(it) }
+        // Each kind is looked for twice: first with its start and its bell both in the player's
+        // view, so that they see the whole task at once, and only then anywhere at all.
+        val seen: (Vec3) -> Boolean = { isInView(player, it) }
+        val anywhere: (Vec3) -> Boolean = { true }
+        fun firstOf(find: ((Vec3) -> Boolean) -> Challenge?) = find(seen) ?: find(anywhere)
+        firstOf { alongTheFloor(player.position, ahead, floor, SHORT_RUN, room, it) }?.let { made.add(it) }
+        firstOf { alongTheFloor(player.position, ahead, floor, LONG_RUN, room, it) }?.let { made.add(it) }
+        firstOf { aroundACorner(player.position, ahead, floor, room, it) }?.let { made.add(it) }
         surfaces
             .filter { it.kind != SurfaceKind.FLOOR && it.height > floor + 0.1f && it.height < floor + HIGHEST_START }
             .sortedWith(compareBy({ it.height }, { it.centre.horizontalDistanceTo(player.position) }))
             .mapNotNull { downFrom(it, player.position, floor, room) }
             .take(FURNITURE_CHALLENGES)
             .forEach { made.add(it) }
-        return made
+        // Every challenge ends on the floor; say which recognised surface that is, where known.
+        return made.map { it.copy(surfaces = (it.surfaces + floorId).filter { id -> id.isNotEmpty() }.distinct()) }
+    }
+
+    /** True when [point] is comfortably inside what the player sees from where they stand. */
+    private fun isInView(player: Viewpoint, point: Vec3): Boolean {
+        val seen = player.sees(point) ?: return false
+        return abs(seen.right) <= IN_VIEW && abs(seen.up) <= IN_VIEW
     }
 
     /** How high the floor is: the recognised floor if there is one, else whatever is under the player. */
@@ -142,17 +227,77 @@ object Challenges {
             ?: room.below(player.position.x, player.position.z, player.position.y)?.height
 
     /** A start in front of the player and a bell [length] metres from it, with clear floor between. */
-    private fun alongTheFloor(from: Vec3, ahead: Vec3, floor: Float, length: Float, room: RoomProbe): Challenge? {
-        for (distance in floatArrayOf(1.0f, 1.3f, 0.8f, 1.6f)) {
+    private fun alongTheFloor(
+        from: Vec3,
+        ahead: Vec3,
+        floor: Float,
+        length: Float,
+        room: RoomProbe,
+        wanted: (Vec3) -> Boolean,
+    ): Challenge? {
+        for (distance in floatArrayOf(1.0f, 1.3f, 0.8f, 1.6f, 2.0f)) {
             for (bearing in floatArrayOf(-20f, 20f, 0f, -45f, 45f)) {
                 val start = onFloor(from + turned(ahead, bearing) * distance, floor)
-                if (!hasRoom(start, floor, room)) continue
+                if (!wanted(start) || !hasRoom(start, floor, room)) continue
                 // Across the player's view first, so that they see the whole run from where they stand.
-                for (heading in floatArrayOf(90f, -90f, 60f, -60f, 120f, -120f, 0f)) {
+                for (heading in floatArrayOf(90f, -90f, 60f, -60f, 120f, -120f, 0f, 30f, -30f)) {
                     val bell = onFloor(start + turned(ahead, heading) * length, floor)
-                    if (hasRoom(bell, floor, room) && isOpenFloor(start, bell, floor, room)) {
+                    if (wanted(bell) && hasRoom(bell, floor, room) && isOpenFloor(start, bell, floor, room)) {
                         return Challenge(start, SurfaceKind.FLOOR, bell, SurfaceKind.FLOOR)
                     }
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * A start and a bell on the floor with something between them, and a corner to go round it
+     * by: the straight way is blocked, both legs of the way round are open.
+     */
+    private fun aroundACorner(
+        from: Vec3,
+        ahead: Vec3,
+        floor: Float,
+        room: RoomProbe,
+        wanted: (Vec3) -> Boolean,
+    ): Challenge? {
+        for (distance in floatArrayOf(1.0f, 1.4f, 0.8f, 1.8f)) {
+            for (bearing in floatArrayOf(-30f, 30f, 0f, -55f, 55f)) {
+                val start = onFloor(from + turned(ahead, bearing) * distance, floor)
+                if (!wanted(start) || !hasRoom(start, floor, room)) continue
+                for (reach in floatArrayOf(2.0f, 2.6f, 1.6f)) {
+                    for (heading in floatArrayOf(0f, 35f, -35f, 70f, -70f, 105f, -105f)) {
+                        val bell = onFloor(start + turned(ahead, heading) * reach, floor)
+                        if (!wanted(bell) || !hasRoom(bell, floor, room) || isOpenFloor(start, bell, floor, room)) continue
+                        val corner = cornerBetween(start, bell, floor, room) ?: continue
+                        return Challenge(start, SurfaceKind.FLOOR, bell, SurfaceKind.FLOOR, via = listOf(corner))
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    /** A place to one side of the straight way from [start] to [bell] from which both can be reached. */
+    private fun cornerBetween(start: Vec3, bell: Vec3, floor: Float, room: RoomProbe): Vec3? {
+        val way = Vec3(bell.x - start.x, 0f, bell.z - start.z).normalized()
+        for (side in floatArrayOf(90f, -90f)) {
+            for (out in floatArrayOf(0.7f, 1.0f, 1.3f, 1.6f)) {
+                for (share in floatArrayOf(0.5f, 0.3f, 0.7f)) {
+                    val corner = onFloor(Vec3.lerp(start, bell, share) + turned(way, side) * out, floor)
+                    val arriving = (corner - start).normalized()
+                    val leaving = (bell - corner).normalized()
+                    if (arriving.dot(leaving) < SHARPEST_TURN) continue
+                    // The line is rounded at the corner, which pulls it inward a little: there
+                    // must be room there too.
+                    val inside = corner + (leaving - arriving).normalized() * CUT_INSIDE
+                    val open =
+                        hasRoom(corner, floor, room) &&
+                            hasRoom(inside, floor, room) &&
+                            isOpenFloor(start, corner, floor, room) &&
+                            isOpenFloor(corner, bell, floor, room)
+                    if (open) return corner
                 }
             }
         }
@@ -172,7 +317,7 @@ object Challenges {
                 for (bearing in floatArrayOf(0f, 30f, -30f, 60f, -60f)) {
                     val bell = onFloor(start + turned(outward, bearing) * distance, floor)
                     if (hasRoom(bell, floor, room) && leadsDown(start, bell, surface.height, floor, room)) {
-                        return Challenge(start, surface.kind, bell, SurfaceKind.FLOOR)
+                        return Challenge(start, surface.kind, bell, SurfaceKind.FLOOR, surfaces = listOf(surface.id))
                     }
                 }
             }
@@ -200,7 +345,7 @@ object Challenges {
     private fun hasRoom(at: Vec3, height: Float, room: RoomProbe): Boolean {
         val spots = listOf(0f to 0f, ROOM_AROUND to 0f, -ROOM_AROUND to 0f, 0f to ROOM_AROUND, 0f to -ROOM_AROUND)
         return spots.all { (dx, dz) ->
-            val ground = room.below(at.x + dx, at.z + dz, height + 0.2f)
+            val ground = room.below(at.x + dx, at.z + dz, height + CLEAR_ABOVE)
             ground != null && ground.flat && abs(ground.height - height) <= SAME_HEIGHT
         } && room.standsAt(at.x, at.z, height, 0f) && room.standsAt(at.x, at.z, height, 90f)
     }

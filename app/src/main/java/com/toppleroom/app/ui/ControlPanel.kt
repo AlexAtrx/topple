@@ -27,6 +27,7 @@ import com.pico.spatial.ui.design.ButtonColors
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.Text
 import com.toppleroom.app.core.PanelParts
+import com.toppleroom.app.core.Stars
 
 /** The buttons of the panel, by the label each one carries. */
 internal object PanelButtons {
@@ -48,6 +49,8 @@ internal object PanelButtons {
  * The bar at the top of the player's view: one or two lines saying what to do next, and the
  * buttons in a row.
  *
+ * @param stars how many stars a finished challenge earned, drawn large beside the text; null
+ *   when there is nothing to score.
  * @param enabled the buttons that can be pressed right now.
  * @param placingBell true while the next pinch on the room stands the bell there.
  * @param inChallenge true while a challenge is being played, which changes what the second row
@@ -61,6 +64,7 @@ internal object PanelButtons {
 @Composable
 internal fun ControlPanel(
     status: String,
+    stars: Int?,
     enabled: Set<String>,
     placingBell: Boolean,
     inChallenge: Boolean,
@@ -97,7 +101,16 @@ internal fun ControlPanel(
             modifier = Modifier.fillMaxWidth().heightIn(min = 62.dp).recordedAs(parts, PanelButtons.STATUS),
             contentAlignment = Alignment.CenterStart,
         ) {
-            Text(text = status, fontSize = 22.sp, color = Color(0xFFDCE4FA))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                if (stars != null) {
+                    // The score of a finished challenge, large enough to read from across the room.
+                    Row {
+                        Text(text = "★".repeat(stars), fontSize = 40.sp, color = Color(0xFFFFC233))
+                        Text(text = "★".repeat(Stars.MOST - stars), fontSize = 40.sp, color = Color(0xFF465072))
+                    }
+                }
+                Text(text = status, fontSize = 22.sp, color = Color(0xFFDCE4FA))
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             for (label in listOf(PanelButtons.GO, PanelButtons.RESET, PanelButtons.UNDO, PanelButtons.CLEAR)) {

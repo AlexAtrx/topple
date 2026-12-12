@@ -52,6 +52,30 @@ class ChallengesTest {
     }
 
     @Test
+    fun inAnOpenRoomEveryFloorChallengeIsLaidOutWhereThePlayerCanSeeAllOfIt() {
+        val made = Challenges.make(listOf(floor), player, roomWith())
+
+        for (challenge in made) {
+            for (point in listOf(challenge.start, challenge.bell)) {
+                val seen = player.sees(point)
+                assertNotNull("$point is behind the player", seen)
+                assertTrue("$point is at $seen in the view", abs(seen!!.right) <= 0.65f && abs(seen.up) <= 0.65f)
+            }
+        }
+    }
+
+    @Test
+    fun whenNothingInViewIsFreeAChallengeIsStillFound() {
+        // Furniture fills everything the player is looking at; the floor to their sides is free.
+        val clutter = Box(-1.2f..1.2f, -6f..-0.4f, top = 0.5f)
+
+        val made = Challenges.make(listOf(floor), player, roomWith(clutter))
+
+        assertTrue("no challenge although the floor to either side is open", made.isNotEmpty())
+        assertFalse(clutter.covers(made.first().start.x, made.first().start.z))
+    }
+
+    @Test
     fun theSecondChallengeIsALongerRun() {
         val second = Challenges.make(listOf(floor), player, roomWith())[1]
 
@@ -73,7 +97,7 @@ class ChallengesTest {
         assertEquals(0f, fromTable.bell.y, tolerance)
         val run = fromTable.start.horizontalDistanceTo(fromTable.bell)
         assertTrue("the bell is $run m from the start", run in 0.7f..1.5f)
-        assertEquals("it comes after the two floor challenges", 2, made.indexOf(fromTable))
+        assertEquals("it comes after the floor challenges", made.count { it.startOn == SurfaceKind.FLOOR }, made.indexOf(fromTable))
     }
 
     @Test
@@ -136,7 +160,9 @@ class ChallengesTest {
             )
 
         val kinds = made.map { it.startOn }
-        assertEquals(listOf(SurfaceKind.FLOOR, SurfaceKind.FLOOR, SurfaceKind.BED, SurfaceKind.TABLE), kinds)
+        assertEquals("the floor first", SurfaceKind.FLOOR, kinds.first())
+        assertEquals(listOf(SurfaceKind.BED, SurfaceKind.TABLE), kinds.filter { it != SurfaceKind.FLOOR })
+        assertEquals("furniture after every floor challenge", kinds.sortedBy { it != SurfaceKind.FLOOR }, kinds)
     }
 
     @Test
@@ -147,12 +173,14 @@ class ChallengesTest {
 
         val made = Challenges.make(listOf(floor), player, room)
 
-        for (challenge in made.filter { it.startOn == SurfaceKind.FLOOR }) {
+        for (challenge in made) {
             assertFalse(bench.covers(challenge.start.x, challenge.start.z))
             assertFalse(bench.covers(challenge.bell.x, challenge.bell.z))
-            for (i in 0..40) {
-                val point = Vec3.lerp(challenge.start, challenge.bell, i / 40f)
-                assertFalse("the straight way crosses the bench at $point", bench.covers(point.x, point.z))
+            for ((a, b) in (listOf(challenge.start) + challenge.via + challenge.bell).zipWithNext()) {
+                for (i in 0..40) {
+                    val point = Vec3.lerp(a, b, i / 40f)
+                    assertFalse("the way crosses the bench at $point", bench.covers(point.x, point.z))
+                }
             }
         }
         assertTrue(made.isNotEmpty())
@@ -190,9 +218,11 @@ class ChallengesTest {
 
         assertTrue(made.isNotEmpty())
         for (challenge in made) {
-            for (i in 0..60) {
-                val point = Vec3.lerp(challenge.start, challenge.bell, i / 60f)
-                assertFalse("the run passes under the leaves at $point", leaves.covers(point.x, point.z))
+            for ((a, b) in (listOf(challenge.start) + challenge.via + challenge.bell).zipWithNext()) {
+                for (i in 0..60) {
+                    val point = Vec3.lerp(a, b, i / 60f)
+                    assertFalse("the run passes under the leaves at $point", leaves.covers(point.x, point.z))
+                }
             }
         }
     }
@@ -242,6 +272,92 @@ class ChallengesTest {
         for (challenge in made) {
             assertFalse("the run crosses the leg", (challenge.start.x - 0.3f) * (challenge.bell.x - 0.3f) < 0f)
         }
+    }
+
+    @Test
+    fun somethingInTheWayGivesAChallengeAroundTheCorner() {
+        // A low divider running away from the player, a little to their right.
+        val divider = Box(-0.2f..0.2f, -2.6f..-1.4f, top = 0.3f)
+        val room = roomWith(divider)
+
+        val made = Challenges.make(listOf(floor), player, room)
+
+        val corner = made.single { it.via.isNotEmpty() }
+        assertEquals("around the corner on the floor", corner.title)
+        assertEquals("it comes after the two straight runs", 2, made.indexOf(corner))
+        // The straight way is blocked...
+        assertTrue((0..60).any { i -> Vec3.lerp(corner.start, corner.bell, i / 60f).let { divider.covers(it.x, it.z) } })
+        // ...and the way by the corner is not.
+        val way = listOf(corner.start) + corner.via + corner.bell
+        for ((a, b) in way.zipWithNext()) {
+            for (i in 0..60) {
+                val point = Vec3.lerp(a, b, i / 60f)
+                assertFalse("the way round crosses the divider at $point", divider.covers(point.x, point.z))
+            }
+        }
+        assertTrue("it is ${corner.length} m by the corner", corner.length > corner.start.horizontalDistanceTo(corner.bell))
+    }
+
+    @Test
+    fun aPlaceInsideOrUnderFurnitureIsNotOpenFloor() {
+        // Tall enough that looking down from knee height would start inside it.
+        val sofa = Box(-3f..3f, -1.4f..-0.8f, top = 0.6f)
+        val room = roomWith(sofa)
+
+        val made = Challenges.make(listOf(floor), player, room)
+
+        for (challenge in made) {
+            for (point in listOf(challenge.start, challenge.bell) + challenge.via) {
+                assertFalse("$point is inside the sofa", sofa.covers(point.x, point.z))
+            }
+        }
+    }
+
+    @Test
+    fun inAnEmptyRoomThereIsNoCornerToGoRound() {
+        assertTrue(Challenges.make(listOf(floor), player, roomWith()).none { it.via.isNotEmpty() })
+    }
+
+    @Test
+    fun aChallengeSaysWhichRecognisedSurfacesItUses() {
+        val table = Box(1.0f..1.6f, -2.0f..-1.4f, top = 0.4f)
+        val named = listOf(floor.copy(id = "the-floor"), surface(SurfaceKind.TABLE, table).copy(id = "the-table"))
+
+        val made = Challenges.make(named, player, roomWith(table))
+
+        assertEquals(listOf("the-floor"), made.first().surfaces)
+        assertEquals(listOf("the-table", "the-floor"), made.single { it.startOn == SurfaceKind.TABLE }.surfaces)
+    }
+
+    @Test
+    fun starsForRingingTheBellForATidyRunAndForAShowyOne() {
+        val task = Challenge(Vec3(0f, 0f, 0f), SurfaceKind.FLOOR, Vec3(1.2f, 0f, 0f), SurfaceKind.FLOOR)
+        val showy = Stars.showy(task)
+
+        // 1.2 m at 5 cm a domino is 24; half as many again is 36.
+        assertEquals(36, showy)
+        assertEquals(0, Stars.earned(rang = false, untouched = 0, reached = 50, showy = showy))
+        assertEquals(1, Stars.earned(rang = true, untouched = 3, reached = 50, showy = showy))
+        assertEquals(2, Stars.earned(rang = true, untouched = 0, reached = 24, showy = showy))
+        assertEquals(3, Stars.earned(rang = true, untouched = 0, reached = 36, showy = showy))
+    }
+
+    @Test
+    fun theLengthOfAChallengeFollowsItsCorners() {
+        val straight = Challenge(Vec3(0f, 0f, 0f), SurfaceKind.FLOOR, Vec3(2f, 0f, 0f), SurfaceKind.FLOOR)
+        val bent = straight.copy(via = listOf(Vec3(1f, 0f, 1f)))
+
+        assertEquals(2f, straight.length, tolerance)
+        assertEquals(2.828f, bent.length, tolerance)
+        assertTrue(Stars.showy(bent) > Stars.showy(straight))
+    }
+
+    @Test
+    fun aDropIsMeasuredAlongTheGroundNotThroughTheAir() {
+        val down = Challenge(Vec3(0f, 0.4f, 0f), SurfaceKind.TABLE, Vec3(1f, 0f, 0f), SurfaceKind.FLOOR)
+
+        assertEquals(1f, down.length, tolerance)
+        assertEquals("from the table down to the floor", down.title)
     }
 
     @Test

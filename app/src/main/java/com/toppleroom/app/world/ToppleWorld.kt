@@ -34,6 +34,7 @@ import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Vector3
 import com.toppleroom.app.core.Challenge
+import com.toppleroom.app.core.Challenges
 import com.toppleroom.app.core.DominoDrop
 import com.toppleroom.app.core.DominoPath
 import com.toppleroom.app.core.DominoPose
@@ -41,8 +42,10 @@ import com.toppleroom.app.core.DominoSpec
 import com.toppleroom.app.core.Ground
 import com.toppleroom.app.core.LevelSurface
 import com.toppleroom.app.core.Palette
+import com.toppleroom.app.core.Rgb
 import com.toppleroom.app.core.RoomProbe
 import com.toppleroom.app.core.RunPlan
+import com.toppleroom.app.core.Stars
 import com.toppleroom.app.core.SurfaceKind
 import com.toppleroom.app.core.Vec3
 import kotlin.math.cos
@@ -109,6 +112,21 @@ class ToppleWorld {
     private var updates: Cancellable? = null
     private var hits: Cancellable? = null
     private val clacks = ClackSounds(markersRoot)
+    private val celebration = Celebration(markersRoot)
+
+    /** Recognised surfaces lit up for a moment, to show the player which ones a challenge means. */
+    private class Glow(val sheet: Entity, val material: PhysicallyBasedMaterial, val tint: Rgb, val peak: Float, var age: Float = 0f) {
+        /** Removes it. Its material was kept open to fade it, so it is closed here by hand. */
+        fun putOut() {
+            sheet.destroy()
+            runCatching { material.close() }
+        }
+    }
+
+    private val glows = ArrayList<Glow>()
+
+    /** The dominoes this run has got to so far: pushed, knocked by another, or the one that struck the bell. */
+    private val reached = HashSet<String>()
     private var clacksAtGo = 0
 
     /**
@@ -211,6 +229,8 @@ class ToppleWorld {
         hits?.cancel()
         hits = null
         clacks.dispose()
+        celebration.dispose()
+        clearGlows()
         room.stop()
         surfaces.stop()
         clearPieces()
@@ -330,7 +350,9 @@ class ToppleWorld {
         challenge = task
         standAgainAfterARun()
         rebuild()
-        Log.i(TAG, "challenge: ${task.title}, start ${start.point}, bell ${bell.point}")
+        lightUp(task)
+        val via = task.via.joinToString(";") { "${it.x},${it.y},${it.z}" }
+        Log.i(TAG, "challenge: ${task.title}, start ${start.point}, via [$via], bell ${bell.point}")
         return true
     }
 
@@ -339,9 +361,103 @@ class ToppleWorld {
         if (!canEdit) return
         plan.clearAll()
         challenge = null
+        clearGlows()
         standAgainAfterARun()
         rebuild()
         Log.i(TAG, "free play")
+    }
+
+    /**
+     * How the challenge went, once its run has settled: the stars earned, and how many dominoes
+     * the third star takes. Null in free play or while a run has not finished.
+     */
+    fun challengeStars(): Pair<Int, Int>? {
+        val task = challenge ?: return null
+        if (phase != RunPhase.SETTLED) return null
+        val showy = Stars.showy(task)
+        return Stars.earned(bellRangAfter != null, untouchedCount(), reachedCount(), showy) to showy
+    }
+
+    /** How many dominoes the run got to, the ones left leaning on the bell included. */
+    fun reachedCount(): Int = dominoes.size - untouchedCount()
+
+    /**
+     * How many dominoes the run never got to: nothing knocked them and they still stand exactly
+     * where they were put. The one that leans on the bell after ringing it is not one of them.
+     */
+    fun untouchedCount(): Int =
+        dominoes.indices.count { i ->
+            if (dominoes[i].getName() in reached) return@count false
+            val transform = dominoes[i].components[TransformComponent::class.java] ?: return@count false
+            val upright = transform.quaternion.rotateVector(Vector3(0f, 1f, 0f)).y >= UNTOUCHED_TILT
+            val at = transform.position
+            upright && Vec3(at.x, 0f, at.z).horizontalDistanceTo(standing[i].pose.base) < UNTOUCHED_SHIFT
+        }
+
+    /**
+     * Shows the player, for a few seconds, which recognised piece of furniture [task] starts on:
+     * a see-through sheet over it and a bright line around its edge. The floor is not lit up. A
+     * sheet that size washes out the whole view, and a line around it runs along the walls and
+     * shows through the furniture standing against them, which looks like a mistake.
+     */
+    private fun lightUp(task: Challenge) {
+        clearGlows()
+        if (task.startOn == SurfaceKind.FLOOR) return
+        val id = task.surfaces.firstOrNull() ?: return
+        val tint = Rgb(0.25f, 1f, 0.55f)
+        surfaces.sheetOver(id, Color4(tint.r, tint.g, tint.b, 0f))?.let { (sheet, material) ->
+            markersRoot.addChild(sheet)
+            glows.add(Glow(sheet, material, tint, GLOW_SHEET))
+        }
+        val corners = surfaces.all.firstOrNull { it.id.toString() == id }?.outline ?: return
+        outline(corners, tint, GLOW_LINE)
+    }
+
+    /** A line of light along the closed edge through [corners]. */
+    private fun outline(corners: List<Vec3>, tint: Rgb, peak: Float) {
+        for (i in corners.indices) {
+            val from = corners[i]
+            val to = corners[(i + 1) % corners.size]
+            val length = from.horizontalDistanceTo(to)
+            if (length < 0.02f) continue
+            val mesh = MeshResource.createBox(Vector3(GLOW_LINE_WIDTH, GLOW_LINE_WIDTH / 2f, length))
+            val material =
+                PhysicallyBasedMaterial.create(BlendingMode.TRANSPARENT).apply { setBaseColor(Color4(tint.r, tint.g, tint.b, 0f)) }
+            val edge = ModelEntity(mesh, material)
+            edge.setName("edge")
+            edge.components[TransformComponent::class.java]?.apply {
+                val middle = Vec3.lerp(from, to, 0.5f)
+                setPosition(Vector3(middle.x, middle.y + GLOW_LINE_WIDTH, middle.z))
+                setEulerAngles(EulerAngles(0f, DominoPath.headingDegrees(from, to), 0f))
+            }
+            markersRoot.addChild(edge)
+            glows.add(Glow(edge, material, tint, peak))
+            mesh.close()
+        }
+    }
+
+    /** Fades the lit-up surfaces in and out again. */
+    private fun fadeGlows(deltaSeconds: Float) {
+        if (glows.isEmpty()) return
+        val done = ArrayList<Glow>()
+        for (glow in glows) {
+            glow.age += deltaSeconds
+            val t = glow.age / GLOW_SECONDS
+            if (t >= 1f) {
+                done.add(glow)
+                continue
+            }
+            // Up quickly, then slowly away.
+            val strength = if (t < 0.15f) t / 0.15f else 1f - (t - 0.15f) / 0.85f
+            glow.material.setBaseColor(Color4(glow.tint.r, glow.tint.g, glow.tint.b, glow.peak * strength))
+        }
+        done.forEach { it.putOut() }
+        glows.removeAll(done)
+    }
+
+    private fun clearGlows() {
+        glows.forEach { it.putOut() }
+        glows.clear()
     }
 
     /** The level surfaces the headset has recognised that something could stand on. */
@@ -350,7 +466,7 @@ class ToppleWorld {
             val kind = SurfaceKind.of(plane.label) ?: return@mapNotNull null
             val heights = plane.outline.map { it.y }
             val level = heights.isNotEmpty() && heights.max() - heights.min() < LEVEL_SPAN
-            if (level && plane.outline.size >= 3) LevelSurface(kind, plane.outline) else null
+            if (level && plane.outline.size >= 3) LevelSurface(kind, plane.outline, plane.id.toString()) else null
         }
 
     /**
@@ -364,6 +480,9 @@ class ToppleWorld {
                 surfaceBelow(x, z, fromHeight)?.let { Ground(it.point.y, it.normal.y >= MIN_FLATNESS) }
 
             override fun standsAt(x: Float, z: Float, height: Float, yawDegrees: Float): Boolean {
+                // Nothing above it: not inside a sofa, not under a table where no pinch can reach.
+                val open = surfaceBelow(x, z, height + Challenges.CLEAR_ABOVE) ?: return false
+                if (kotlin.math.abs(open.point.y - height) > STANDS_AT_HEIGHT) return false
                 val footing = footingAt(x, z, yawDegrees, height + RunPlan.DROP_CLEARANCE) ?: return false
                 return kotlin.math.abs(footing.pose.base.y - height) <= STANDS_AT_HEIGHT
             }
@@ -506,6 +625,8 @@ class ToppleWorld {
         setMarkersVisible(false)
         clearStopMarker()
         bellRangAfter = null
+        reached.clear()
+        reached.add(first.getName())
         clacksAtGo = clacks.played
         phase = RunPhase.RUNNING
         runSeconds = 0f
@@ -571,6 +692,8 @@ class ToppleWorld {
         val first = hit.entityA?.getName() ?: return
         val second = hit.entityB?.getName() ?: return
         if (!first.startsWith(DOMINO_PREFIX) || !second.startsWith(DOMINO_PREFIX)) return
+        reached.add(first)
+        reached.add(second)
         // Each knock is reported twice, once from either domino; the second is dropped as too soon.
         clacks.clack(hit.position.toVec3(), hit.impulse.toVec3().length / HARD_KNOCK)
     }
@@ -578,6 +701,8 @@ class ToppleWorld {
     private fun tick(deltaSeconds: Float) {
         onFrame?.invoke(deltaSeconds)
         clacks.onFrame(deltaSeconds)
+        celebration.onFrame(deltaSeconds)
+        fadeGlows(deltaSeconds)
         swellBell(deltaSeconds)
         if (phase != RunPhase.RUNNING) return
         runSeconds += deltaSeconds
@@ -599,6 +724,9 @@ class ToppleWorld {
             )
             // A run that rang the bell did what it was built for, wherever it ended.
             if (fallen < dominoes.size && bellRangAfter == null) markWhereItStopped()
+            challengeStars()?.let { (stars, showy) ->
+                Log.i(TAG, "challenge stars: $stars of ${Stars.MOST} (${reachedCount()} reached, ${untouchedCount()} untouched, $showy for the third)")
+            }
         }
     }
 
@@ -698,6 +826,7 @@ class ToppleWorld {
     private fun ringBell(by: String) {
         if (phase != RunPhase.RUNNING || bellRangAfter != null) return
         if (!by.startsWith(DOMINO_PREFIX)) return
+        reached.add(by)
         bellRangAfter = runSeconds
         bellSwell = BELL_SWELL_SECONDS
         val heard =
@@ -708,6 +837,10 @@ class ToppleWorld {
                 .onFailure { Log.w(TAG, "could not play the bell", it) }
                 .getOrDefault(false)
         Log.i(TAG, "bell rang after ${"%.2f".format(runSeconds)} s, struck by $by, sound ${if (heard) "started" else "FAILED"}")
+        bellAt?.let { at ->
+            celebration.sparkle(Vec3(at.x, at.y + BELL_BASE_HEIGHT + BELL_DOME_RADIUS, at.z))
+            if (challenge != null) celebration.fanfareSoon(at, FANFARE_DELAY)
+        }
     }
 
     /** The bell swells for a moment when it rings, so the win is seen as well as heard. */
@@ -1043,6 +1176,19 @@ class ToppleWorld {
     private companion object {
         const val TAG = "Topple.World"
         const val DOMINO_PREFIX = "domino_"
+
+        /** A domino tilted less and shifted less than this has not been touched by the run. */
+        const val UNTOUCHED_TILT = 0.97f
+        const val UNTOUCHED_SHIFT = 0.01f
+
+        /** How long a recognised surface stays lit up, and how strongly at most. */
+        const val GLOW_SECONDS = 3.5f
+        const val GLOW_SHEET = 0.22f
+        const val GLOW_LINE = 0.95f
+        const val GLOW_LINE_WIDTH = 0.016f
+
+        /** How long after the bell the fanfare starts, in seconds. */
+        const val FANFARE_DELAY = 0.35f
 
         /** A domino that would stand this far above or below the surface asked about is not on it. */
         const val STANDS_AT_HEIGHT = 0.03f
