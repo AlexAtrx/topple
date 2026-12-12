@@ -84,19 +84,40 @@ class ChallengesTest {
     }
 
     @Test
-    fun aTableGivesAChallengeFromItsTopDownToTheFloor() {
-        val table = Box(1.0f..1.6f, -2.0f..-1.4f, top = 0.4f)
+    fun aLowTableGivesAChallengeFromItsTopDownToTheFloor() {
+        val table = Box(1.0f..1.6f, -2.0f..-1.4f, top = 0.2f)
 
         val made = Challenges.make(listOf(floor, surface(SurfaceKind.TABLE, table)), player, roomWith(table))
 
         val fromTable = made.single { it.startOn == SurfaceKind.TABLE && it.dropsDown }
         assertEquals("from the table down to the floor", fromTable.title)
+        assertEquals("dominoes fall that far by themselves", 0f, fromTable.chute, 0f)
         assertTrue("the start is not on the table: ${fromTable.start}", table.covers(fromTable.start.x, fromTable.start.z))
-        assertEquals(0.4f, fromTable.start.y, tolerance)
+        assertEquals(0.2f, fromTable.start.y, tolerance)
         assertFalse("the bell is on the table: ${fromTable.bell}", table.covers(fromTable.bell.x, fromTable.bell.z))
         assertEquals(0f, fromTable.bell.y, tolerance)
         val run = fromTable.start.horizontalDistanceTo(fromTable.bell)
         assertTrue("the bell is $run m from the start", run in 0.7f..1.5f)
+        assertEquals("it comes after the floor challenges", made.count { it.startOn == SurfaceKind.FLOOR }, made.indexOf(fromTable))
+    }
+
+    @Test
+    fun aHigherTableGivesAChallengeDownAChute() {
+        val table = Box(1.0f..1.6f, -2.0f..-1.4f, top = 0.4f)
+        val room = roomWith(table)
+
+        val made = Challenges.make(listOf(floor, surface(SurfaceKind.TABLE, table)), player, room)
+
+        val fromTable = made.single { it.startOn == SurfaceKind.TABLE && it.dropsDown }
+        assertEquals("from the table down to the floor", fromTable.title)
+        assertTrue("the start is not on the table: ${fromTable.start}", table.covers(fromTable.start.x, fromTable.start.z))
+        assertEquals(0.4f, fromTable.start.y, tolerance)
+        assertEquals(0f, fromTable.bell.y, tolerance)
+        // The straight line from the start to the bell gets a chute, the one the challenge counted on.
+        val line = Slides.plan(RunPlan().apply { add(fromTable.start); add(fromTable.bell) }.dominoDrops(), room)
+        val chute = line.slides.single()
+        assertEquals(fromTable.chute, chute.catcherAlong - chute.pusherAlong, 0.02f)
+        assertTrue("no dominoes after the catcher", line.drops.indexOf(chute.catcher) < line.drops.lastIndex)
         assertEquals("it comes after the floor challenges", made.count { it.startOn == SurfaceKind.FLOOR }, made.indexOf(fromTable))
     }
 
@@ -132,7 +153,7 @@ class ChallengesTest {
     }
 
     @Test
-    fun furnitureTooHighForARunToSurviveTheDropIsLeftOut() {
+    fun furnitureTooHighForAChuteIsLeftOutAndNoChuteComesOffACushion() {
         val cupboard = Box(1.0f..1.8f, -2.2f..-1.4f, top = 1.3f)
         val stool = Box(-1.6f..-1.0f, -2.0f..-1.4f, top = 0.4f)
 
@@ -144,12 +165,12 @@ class ChallengesTest {
             )
 
         assertTrue(made.none { it.startOn == SurfaceKind.CABINET })
-        assertNotNull(made.singleOrNull { it.startOn == SurfaceKind.CHAIR && it.dropsDown })
+        assertTrue(made.none { it.startOn == SurfaceKind.CHAIR })
     }
 
     @Test
     fun lowerFurnitureComesFirst() {
-        val low = Box(1.0f..1.6f, -2.0f..-1.4f, top = 0.3f)
+        val low = Box(1.0f..1.6f, -2.0f..-1.4f, top = 0.2f)
         val high = Box(-1.8f..-1.0f, -2.4f..-1.6f, top = 0.42f)
 
         val made =
@@ -395,7 +416,7 @@ class ChallengesTest {
 
         val made = Challenges.make(listOf(floor, LevelSurface(SurfaceKind.CABINET, cabinet.corners(), "cab")), player, roomWith(cabinet))
 
-        val along = made.single { it.startOn == SurfaceKind.CABINET }
+        val along = made.single { it.startOn == SurfaceKind.CABINET && !it.dropsDown }
         assertEquals("along the cabinet", along.title)
         assertEquals(SurfaceKind.CABINET, along.bellOn)
         assertFalse(along.dropsDown)
@@ -405,7 +426,7 @@ class ChallengesTest {
         }
         assertEquals(0.6f, along.length, tolerance)
         assertEquals("it lights up the cabinet and nothing else", listOf("cab"), along.surfaces)
-        assertEquals("it comes after the floor challenges", made.count { it.startOn == SurfaceKind.FLOOR }, made.indexOf(along))
+        assertTrue("it comes after the floor challenges", made.indexOf(along) >= made.count { it.startOn == SurfaceKind.FLOOR })
     }
 
     @Test
@@ -414,7 +435,7 @@ class ChallengesTest {
 
         val made = Challenges.make(listOf(floor, surface(SurfaceKind.TABLE, far)), player, roomWith(far))
 
-        assertTrue(made.none { it.startOn == SurfaceKind.TABLE })
+        assertTrue(made.none { it.startOn == SurfaceKind.TABLE && !it.dropsDown })
     }
 
     @Test

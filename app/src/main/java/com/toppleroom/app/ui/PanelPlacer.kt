@@ -75,6 +75,12 @@ internal class PanelPlacer(private val viewpoint: () -> Viewpoint?, private val 
         )
     }
 
+    /** Debug: hides the panel, or shows it again, for pictures of what is behind it. */
+    fun hide(hidden: Boolean) {
+        panel?.enabled = !hidden
+        Log.i(TAG, if (hidden) "panel hidden" else "panel shown")
+    }
+
     /** The panel as it is drawn right now, or null while the head position is unknown. */
     fun frame(): PanelFrame? = frame
 

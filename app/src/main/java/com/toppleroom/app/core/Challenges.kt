@@ -81,6 +81,8 @@ fun interface RoomProbe {
  * @property via the corners of one way that works, when the straight way does not. The player is
  *   not shown these; they are how the maker knows the challenge can be done.
  * @property surfaces the recognised surfaces it uses, by their ids, to light them up.
+ * @property chute how much of the way, in metres, a chute takes down from the furniture to the
+ *   floor; 0 when the run needs none. No dominoes stand there.
  */
 data class Challenge(
     val start: Vec3,
@@ -89,6 +91,7 @@ data class Challenge(
     val bellOn: SurfaceKind,
     val via: List<Vec3> = emptyList(),
     val surfaces: List<String> = emptyList(),
+    val chute: Float = 0f,
 ) {
     /** The task in a few words, to finish a sentence that begins "Challenge 2: ...". */
     val title: String
@@ -120,7 +123,7 @@ object Stars {
 
     /** How many dominoes the run has to take with it for the third star of [challenge]. */
     fun showy(challenge: Challenge, spacing: Float = DominoSpec.SPACING): Int =
-        ceil(challenge.length / spacing * SHOWY).toInt()
+        ceil((challenge.length - challenge.chute) / spacing * SHOWY).toInt()
 
     /**
      * @param rang true when the bell rang.
@@ -146,7 +149,8 @@ object Stars {
  * The labels say what a surface is (the floor, a table, a bed); the scan says where it is really
  * flat and free. A place is only used when both agree: the scan must find a flat spot at the
  * height the recognised surface is at, with room around it. Dominoes can run along a surface and
- * fall off its edge to a lower one, but never climb, so the bell is always on the floor.
+ * fall off its edge to a lower one, but never climb, so the bell is always on the floor. Off
+ * higher furniture the run goes on down a chute, which the game builds where the line drops.
  */
 object Challenges {
     /** How far apart the start and the bell of the first, easy challenge are, in metres. */
@@ -155,13 +159,21 @@ object Challenges {
     /** The same for the second challenge. */
     const val LONG_RUN = 2.4f
 
+    /** Off furniture this much higher than the floor, or more, the run goes down a chute: see [Slide.FROM]. */
+    const val CHUTE_FROM = Slide.FROM
+
     /**
-     * Furniture higher than this above the floor is left out, in metres. Runs came through a
-     * 19 cm drop off a bed frame and a 36 cm drop off a side table every time they were tried,
-     * but only sometimes through the 53 cm drop off a sideboard: the falling domino tumbles too
-     * far to be sure of knocking the ones on the floor.
+     * How far the line runs along the top before the pusher, at least, in metres: a domino or
+     * two besides the start, so the player builds something up there.
      */
-    const val HIGHEST_START = 0.45f
+    private const val CHUTE_RUN_UP = 0.1f
+
+    /** How far beyond the catcher a chute challenge's bell stands, in metres, in the order tried. */
+    private val AFTER_THE_CHUTE = floatArrayOf(0.45f, 0.65f, 0.3f)
+
+    /** How far from a start the edge of its top is looked for, and in what steps, in metres. */
+    private const val EDGE_SEARCH = 1.5f
+    private const val EDGE_STEP = 0.01f
 
     /**
      * How far above a place the room is looked down from, in metres, to be sure the place is not
@@ -239,10 +251,19 @@ object Challenges {
         firstOf { alongTheFloor(player.position, ahead, floor, SHORT_RUN, room, it) }?.let { made.add(it) }
         firstOf { alongTheFloor(player.position, ahead, floor, LONG_RUN, room, it) }?.let { made.add(it) }
         firstOf { aroundACorner(player.position, ahead, floor, room, it) }?.let { made.add(it) }
+        // Off furniture down to the floor: by falling dominoes where the drop is small, down a
+        // chute where it is bigger. Lower furniture first.
         surfaces
-            .filter { it.kind != SurfaceKind.FLOOR && it.height > floor + 0.1f && it.height < floor + HIGHEST_START }
+            .filter { it.kind != SurfaceKind.FLOOR && it.height > floor + 0.1f && it.height <= floor + Slide.MOST }
+            .filter { it.height < player.position.y - LOOK_DOWN_ON }
             .sortedWith(compareBy({ it.height }, { it.centre.horizontalDistanceTo(player.position) }))
-            .mapNotNull { downFrom(it, player.position, floor, room) }
+            .mapNotNull {
+                when {
+                    it.height <= floor + CHUTE_FROM -> downFrom(it, player.position, floor, room)
+                    it.kind in FIRM_TOPS -> firstOf { wanted -> downAChute(it, player.position, floor, room, wanted) }
+                    else -> null
+                }
+            }
             .take(FURNITURE_CHALLENGES)
             .forEach { made.add(it) }
         // Along the top of furniture, the start and the bell both up there. Nothing falls, so any
@@ -417,6 +438,57 @@ object Challenges {
                     }
                 }
             }
+        }
+        return null
+    }
+
+    /**
+     * A run along the top of [surface], too high for falling dominoes, over its edge and down a
+     * chute to a bell on the floor beyond: the line from the start to the bell is straight, and
+     * the game puts the chute in where it drops.
+     */
+    private fun downAChute(surface: LevelSurface, player: Vec3, floor: Float, room: RoomProbe, wanted: (Vec3) -> Boolean): Challenge? {
+        val centre = surface.centre
+        val starts = placesOn(surface).filter { hasRoom(it, surface.height, room) }.sortedBy { it.horizontalDistanceTo(player) }
+        for (start in starts) {
+            if (!wanted(start)) continue
+            // Off the nearest edge: away from the middle of the surface, or toward the player from it.
+            val away = Vec3(start.x - centre.x, 0f, start.z - centre.z).normalized()
+            val outward = if (away == Vec3.ZERO) Vec3(player.x - centre.x, 0f, player.z - centre.z).normalized() else away
+            if (outward == Vec3.ZERO) continue
+            for (bearing in floatArrayOf(0f, 30f, -30f, 60f, -60f, 90f, -90f)) {
+                val way = turned(outward, bearing)
+                val edge = edgeOf(start, way, surface.height, room) ?: continue
+                val slide = Slide(edge, way, surface.height, floor)
+                val pusher = slide.at(slide.pusherAlong, surface.height)
+                if (start.horizontalDistanceTo(pusher) < CHUTE_RUN_UP) continue
+                if (!Slides.fits(slide, room) || !isOpenAt(start, pusher, surface.height, room)) continue
+                val catcher = slide.at(slide.catcherAlong, floor)
+                for (beyond in AFTER_THE_CHUTE) {
+                    val bell = slide.at(slide.catcherAlong + beyond, floor)
+                    if (!wanted(bell) || !hasRoom(bell, floor, room) || !isOpenFloor(catcher, bell, floor, room)) continue
+                    return Challenge(
+                        start,
+                        surface.kind,
+                        bell,
+                        SurfaceKind.FLOOR,
+                        surfaces = listOf(surface.id).filter { it.isNotEmpty() },
+                        chute = slide.catcherAlong - slide.pusherAlong,
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    /** Where the top at [height] ends going from [from] along [way], or null when it goes on past arm's reach. */
+    private fun edgeOf(from: Vec3, way: Vec3, height: Float, room: RoomProbe): Vec3? {
+        var along = 0f
+        while (along < EDGE_SEARCH) {
+            val next = from + way * (along + EDGE_STEP)
+            val ground = room.below(next.x, next.z, height + 0.2f)
+            if (ground == null || abs(ground.height - height) > SAME_HEIGHT) return Vec3(from.x + way.x * along, height, from.z + way.z * along)
+            along += EDGE_STEP
         }
         return null
     }

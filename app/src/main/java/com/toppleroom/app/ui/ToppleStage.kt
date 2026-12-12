@@ -37,6 +37,7 @@ import com.toppleroom.app.core.PanelParts
 import com.toppleroom.app.core.PanelSize
 import com.toppleroom.app.core.RoomSight
 import com.toppleroom.app.core.RunPlan
+import com.toppleroom.app.core.Slides
 import com.toppleroom.app.core.Stars
 import com.toppleroom.app.core.Vec3
 import com.toppleroom.app.core.Viewpoint
@@ -192,7 +193,12 @@ fun ToppleStage() {
                     "status" -> Log.i(TAG, "status now: $status [beckoning ${beckon ?: "nothing"}]")
                     // "metres" holds the panel that far from the eyes, even behind a wall; with no
                     // argument it goes back to choosing its own distance.
-                    "panel" -> placer.hold(argument?.toFloatOrNull())
+                    "panel" ->
+                        when (argument) {
+                            // "off" hides it for pictures, "on" shows it again
+                            "off", "on" -> placer.hide(argument == "off")
+                            else -> placer.hold(argument?.toFloatOrNull())
+                        }
                     "sight" -> Log.i(TAG, "sight: ${placer.describe()}")
                     "deaf" -> ignoreRoomPinches[0] = argument == "on"
                     // "on" or "off": real furniture hiding pieces, the room drawn as a tint, shadows
@@ -277,7 +283,7 @@ fun ToppleStage() {
             // settled without it: challenges made before the bed or the table are known leave
             // them out.
             val surfacesKnown =
-                world.surfaces.all.any { it.label == "FLOOR" } || System.currentTimeMillis() - announcedAt > SURFACES_WAIT_MILLIS
+                world.surfaces.has("FLOOR") || System.currentTimeMillis() - announcedAt > SURFACES_WAIT_MILLIS
             val groundReady = (announced && surfacesKnown) || world.hasBoard
             if (groundReady && view != null && intro.wants(System.currentTimeMillis())) {
                 if (deck.deal(world, view, guided = true)) {
@@ -717,13 +723,17 @@ private fun statusLine(
             }
         RunPhase.READY ->
             when {
+                world.chuteRefused == Slides.Why.TOO_HIGH ->
+                    "$pieces dominoes. The line drops off something too high even for a chute: keep to lower furniture."
+                world.chuteRefused == Slides.Why.NO_ROOM ->
+                    "$pieces dominoes. The line drops too far for dominoes, and there is no clear floor there for a chute."
                 coaching && world.reachesBell -> "That reaches the bell. Now press Go and watch them fall."
                 coaching -> "The line stops short of the bell. Pinch right beside it, or press Go to try."
                 task != null && world.reachesBell ->
                     "$pieces dominoes, right up to the bell. Press Go, or make the run longer for more stars."
                 task != null -> "$pieces dominoes. Keep going to the bell, or press Go."
-                world.hasBell -> "$pieces dominoes and a bell. Keep drawing, or press Go."
-                else -> "$pieces dominoes. Keep drawing to extend the line, or press Go."
+                world.hasBell -> "$pieces dominoes${chuteWords(world)} and a bell. Keep drawing, or press Go."
+                else -> "$pieces dominoes${chuteWords(world)}. Keep drawing to extend the line, or press Go."
             }
         RunPhase.RUNNING ->
             if (world.bellRangAfter != null) "The bell rang!" else "${world.fallenCount()} of $pieces down"
@@ -764,9 +774,18 @@ private fun statusLine(
     }
 }
 
+/** ", a chute" when the line goes down one, for the count of what was built. */
+private fun chuteWords(world: ToppleWorld): String =
+    when (world.chuteCount) {
+        0 -> ""
+        1 -> ", a chute"
+        else -> ", ${world.chuteCount} chutes"
+    }
+
 /** A hint for how [task] is done, to follow its title. */
 private fun tipFor(task: Challenge): String =
     when {
+        task.chute > 0f -> "Draw over the edge to the bell. A chute will take the ball down."
         task.dropsDown -> "Draw over the edge to the bell."
         task.via.isNotEmpty() -> "Something is in the way: go round it."
         else -> "Pinch or draw from the green spot to the bell."

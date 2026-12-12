@@ -43,11 +43,46 @@ internal class RoomSurfaces(private val root: Entity) {
         internal val rotation: Quat,
     )
 
-    private val planes = HashMap<UUID, Plane>()
+    /** A surface as the headset reported it, in its own space. */
+    private class Reported(
+        val id: UUID,
+        val label: String,
+        val facesUp: Boolean,
+        val position: Vector3,
+        val rotation: Quat,
+        val vertices: List<Vector3>,
+    )
+
+    private val reported = HashMap<UUID, Reported>()
     private var subscription: Cancellable? = null
 
+    /**
+     * Every recognised surface, brought into the game's space now. Converting when asked rather
+     * than when reported keeps them right if the game's space moves against the room: once a
+     * launch reported the floor 1.6 m below where it was until the next report came.
+     */
     val all: List<Plane>
-        get() = planes.values.toList()
+        get() = reported.values.mapNotNull { inGame(it) }
+
+    /** True when the headset has recognised a surface it calls [label], wherever it is. */
+    fun has(label: String): Boolean = reported.values.any { it.label == label }
+
+    private fun inGame(surface: Reported): Plane? =
+        runCatching {
+                val position = root.convertPositionFrom(surface.position, null)
+                val rotation = root.convertRotationFrom(surface.rotation, null)
+                Plane(
+                    id = surface.id,
+                    label = surface.label,
+                    facesUp = surface.facesUp,
+                    centre = position.toVec3(),
+                    outline = surface.vertices.map { (rotation.rotateVector(it) + position).toVec3() },
+                    position = position,
+                    rotation = rotation,
+                )
+            }
+            .onFailure { Log.e(TAG, "could not place a recognised surface", it) }
+            .getOrNull()
 
     fun start() {
         if (subscription != null) return
@@ -55,23 +90,19 @@ internal class RoomSurfaces(private val root: Entity) {
             PlaneTrackingManager.subscribeAnchorUpdate { update ->
                 val anchor = update.anchor
                 if (update.event == AnchorUpdate.Event.REMOVED) {
-                    planes.remove(anchor.anchorUUID)
+                    reported.remove(anchor.anchorUUID)
                     return@subscribeAnchorUpdate
                 }
                 runCatching {
-                        // The anchor is given in the headset's own space; bring it into the game's.
-                        val position = root.convertPositionFrom(anchor.transform.position, null)
-                        val rotation = root.convertRotationFrom(anchor.transform.rotation.toQuat(), null)
-                        val outline = anchor.vertices.map { (rotation.rotateVector(it) + position).toVec3() }
-                        planes[anchor.anchorUUID] =
-                            Plane(
+                        // Kept in the headset's own space; see [all].
+                        reported[anchor.anchorUUID] =
+                            Reported(
                                 id = anchor.anchorUUID,
                                 label = anchor.semantics.toString(),
                                 facesUp = anchor.planeOrientation == PlaneOrientation.HORIZONTAL_UPWARD,
-                                centre = position.toVec3(),
-                                outline = outline,
-                                position = position,
-                                rotation = rotation,
+                                position = anchor.transform.position,
+                                rotation = anchor.transform.rotation.toQuat(),
+                                vertices = anchor.vertices.toList(),
                             )
                     }
                     .onFailure { Log.e(TAG, "could not read a recognised surface", it) }
@@ -88,7 +119,7 @@ internal class RoomSurfaces(private val root: Entity) {
      */
     fun sheetOver(id: String, color: Color4): Pair<Entity, PhysicallyBasedMaterial>? {
         val uuid = runCatching { UUID.fromString(id) }.getOrNull() ?: return null
-        val plane = planes[uuid] ?: return null
+        val plane = reported[uuid]?.let { inGame(it) } ?: return null
         return runCatching {
                 val mesh = MeshResource.loadFromPlaneAnchor(uuid)
                 val material = PhysicallyBasedMaterial.create(BlendingMode.TRANSPARENT).apply { setBaseColor(color) }
@@ -110,7 +141,7 @@ internal class RoomSurfaces(private val root: Entity) {
         subscription?.cancel()
         subscription = null
         runCatching { PlaneTrackingManager.stop() }
-        planes.clear()
+        reported.clear()
     }
 
     private companion object {

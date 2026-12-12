@@ -94,9 +94,42 @@ def fanfare(seconds=1.6):
     return samples
 
 
+def roll(seconds=2.0):
+    """A wooden ball rolling down a wooden chute, made to loop without a seam.
+
+    A low rumble (noise through two gentle low-pass filters), the hollow note of the board
+    under it, and a soft tick as the ball turns over the grain. Every repeating part fits a
+    whole number of times into the loop, and the noise is taken from the middle of a longer run
+    and cross-faded at the join.
+    """
+    noise = random.Random(11)
+    count = int(seconds * RATE)
+    raw = [noise.uniform(-1, 1) for _ in range(3 * count)]
+    smooth = 0.0
+    smoother = 0.0
+    filtered = []
+    for x in raw:
+        smooth += 0.06 * (x - smooth)  # about 450 Hz
+        smoother += 0.06 * (smooth - smoother)
+        filtered.append(smoother)
+    middle = filtered[count:2 * count]
+    fade = int(0.05 * RATE)
+    for i in range(fade):  # cross-fade the end into what came before the start
+        w = i / fade
+        middle[i] = middle[i] * w + filtered[count - fade + i] * (1 - w)
+    samples = []
+    for i in range(count):
+        t = i / RATE
+        body = 0.35 * math.sin(2 * math.pi * 150 * t) + 0.2 * math.sin(2 * math.pi * 300 * t + 0.7)
+        turn = 0.75 + 0.25 * math.sin(2 * math.pi * 9 * t)  # the grain going by, 18 times a loop
+        samples.append((14 * middle[i] + 0.25 * body) * turn)
+    return samples
+
+
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     write("bell.wav", bell(), push=1.6)
     write("win.wav", fanfare(), push=1.4)
     for n, pitch in enumerate((0.92, 1.0, 1.09), start=1):
         write(f"clack{n}.wav", clack(seed=n, pitch=pitch), push=2.5)
+    write("roll.wav", roll(), push=1.5)

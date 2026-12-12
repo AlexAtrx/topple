@@ -47,6 +47,7 @@ import com.toppleroom.app.core.Rgb
 import com.toppleroom.app.core.RoomProbe
 import com.toppleroom.app.core.RunPlan
 import com.toppleroom.app.core.ShadowPatch
+import com.toppleroom.app.core.Slides
 import com.toppleroom.app.core.Stars
 import com.toppleroom.app.core.SurfaceKind
 import com.toppleroom.app.core.Vec3
@@ -96,6 +97,17 @@ class ToppleWorld {
 
     /** Soft shadows under the pieces. */
     private val shadows = ContactShadows(markersRoot)
+
+    /** The chutes that take the line down from high furniture, and their balls. */
+    private val chutes = Chutes(piecesRoot, shadows)
+
+    /** How many chutes the line goes down. */
+    val chuteCount: Int
+        get() = chutes.count
+
+    /** Why the line drops off furniture somewhere without a chute to take it down, or null when it does not. */
+    var chuteRefused: Slides.Why? = null
+        private set
     internal val surfaces = RoomSurfaces(root)
 
     /** The board the game brings when the player keeps their room to themselves. */
@@ -364,6 +376,7 @@ class ToppleWorld {
         fitProbe = null
         dominoMaterials.values.forEach { it.close() }
         dominoMaterials.clear()
+        chutes.dispose()
         shadows.dispose()
         look.dispose()
     }
@@ -773,6 +786,17 @@ class ToppleWorld {
         return rotation.rotateVector(Vector3(0f, 1f, 0f)).y < 0.7f
     }
 
+    /** The surface under a ball at [at]: the room, or the chute it rolls down. */
+    private fun groundUnderABall(at: Vec3): SurfaceHit? {
+        val scene = root.scene ?: return null
+        val hit =
+            scene
+                .rayCast(at.toVector3(), Vector3(0f, -1f, 0f), BALL_SHADOW_REACH, CollisionCastHitMode.NEAREST, Layers.UNDER_A_BALL, root)
+                .results
+                .firstOrNull() ?: return null
+        return SurfaceHit(hit.position.toVec3(), hit.normal.toVec3())
+    }
+
     /** Raw numbers behind the test-fit at ([x], [z]), for debugging. */
     fun describeFit(x: Float, z: Float, yawDegrees: Float, fromHeight: Float): String {
         val scene = root.scene ?: return "no scene"
@@ -820,7 +844,8 @@ class ToppleWorld {
         if (phase != RunPhase.RUNNING) return
         val first = hit.entityA?.getName() ?: return
         val second = hit.entityB?.getName() ?: return
-        if (!first.startsWith(DOMINO_PREFIX) || !second.startsWith(DOMINO_PREFIX)) return
+        val dominoOrBall = { name: String -> name.startsWith(DOMINO_PREFIX) || chutes.isBall(name) }
+        if (!dominoOrBall(first) || !dominoOrBall(second)) return
         reached.add(first)
         reached.add(second)
         // Each knock is reported twice, once from either domino; the second is dropped as too soon.
@@ -832,6 +857,7 @@ class ToppleWorld {
         standUpSome(deltaSeconds)
         growFaces(deltaSeconds)
         followShadows()
+        chutes.onFrame(deltaSeconds) { at -> groundUnderABall(at) }
         clacks.onFrame(deltaSeconds)
         celebration.onFrame(deltaSeconds)
         guide.onFrame(deltaSeconds)
@@ -845,7 +871,8 @@ class ToppleWorld {
         sampleTimer = 0f
         letGoOfLostDominoes()
         val fallen = fallenCount()
-        if (fallen != lastFallen) {
+        // A ball on its way down a chute is the run going on, though no domino falls meanwhile.
+        if (fallen != lastFallen || chutes.anyRolling()) {
             lastFallen = fallen
             secondsSinceProgress = 0f
         }
@@ -959,7 +986,7 @@ class ToppleWorld {
     /** Something touched the bell. The first touch of a run by one of the pieces is the win. */
     private fun ringBell(by: String) {
         if (phase != RunPhase.RUNNING || bellRangAfter != null) return
-        if (!by.startsWith(DOMINO_PREFIX)) return
+        if (!by.startsWith(DOMINO_PREFIX) && !chutes.isBall(by)) return
         reached.add(by)
         bellRangAfter = runSeconds
         bellSwell = BELL_SWELL_SECONDS
@@ -1053,7 +1080,12 @@ class ToppleWorld {
     private fun rebuild() {
         val started = System.nanoTime()
         syncBell()
-        val wanted = plan.dominoDrops()
+        // Where the line drops off high furniture, a chute and its ball take over.
+        val planned = Slides.plan(plan.dominoDrops(), probe())
+        planned.refused.forEach { Log.i(TAG, "no chute for ${it.detail}") }
+        chuteRefused = planned.refused.firstOrNull()?.why
+        chutes.sync(planned.slides)
+        val wanted = planned.drops
         var keep = 0
         // Where the bell moved, every place has to be tested again.
         if (bellAt == fittedAroundBell) {
@@ -1169,8 +1201,9 @@ class ToppleWorld {
         )
     }
 
-    /** After the line changed: the marks, the guide and the phase follow it. */
+    /** After the line changed: the marks, the guide and the phase follow it, and every ball waits on its landing. */
     private fun syncPieces() {
+        chutes.resetBalls()
         standingStarted = System.nanoTime()
         standingWork = 0L
         standingFrames = 0
@@ -1620,6 +1653,9 @@ class ToppleWorld {
         /** How long one domino takes to rise, in seconds, and how far past full height it goes, roughly. */
         const val RISE_SECONDS = 0.16f
         const val RISE_OVERSHOOT = 1.7f
+
+        /** How far below a ball its shadow is looked for, in metres. */
+        const val BALL_SHADOW_REACH = 2f
 
         /** Movement smaller than this, in metres (or quaternion parts), leaves a shadow where it is. */
         const val SHADOW_STILL = 0.0005f
