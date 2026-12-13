@@ -4,6 +4,8 @@ Domino runs on your own furniture, for PICO's mixed reality headsets.
 
 Topple scans the room you're in, works out where the floor, the tables, the bed and the cabinets are, and lets you build a domino run across them. Pinch a spot, or pinch and drag to draw a line, and the dominoes stand up along it. Press Go and watch it fall. If the run reaches the little gold bell, you win.
 
+There's a short video of it running in the PICO emulator: https://youtu.be/SlR8e7SEh_U
+
 ![A run coming off the window seat and down a chute](docs/chute.jpg)
 
 ## What's in it
