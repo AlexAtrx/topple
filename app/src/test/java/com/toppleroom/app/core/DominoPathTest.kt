@@ -181,4 +181,25 @@ class DominoPathTest {
         assertFalse(DominoPath.footprintTouchesCircle(square, bell, 0.05f))
         assertTrue(DominoPath.footprintTouchesCircle(cornerOn, bell, 0.05f))
     }
+
+    @Test
+    fun aDominoStrikesABellRightInFrontOfIt() {
+        val facingSouth = DominoPose(Vec3(0f, 0.4f, 0f), yawDegrees = 0f)
+
+        assertTrue(DominoPath.strikes(facingSouth, Vec3(0f, 0.4f, 0.08f), 0.045f))
+        assertTrue(DominoPath.strikes(facingSouth, Vec3(0.04f, 0.4f, 0.1f), 0.045f))
+    }
+
+    @Test
+    fun aDominoFallingPastABellOrAwayFromItDoesNotStrikeIt() {
+        val facingSouth = DominoPose(Vec3(0f, 0.4f, 0f), yawDegrees = 0f)
+
+        assertFalse("too far to one side", DominoPath.strikes(facingSouth, Vec3(0.08f, 0.4f, 0.1f), 0.045f))
+        assertFalse("behind it", DominoPath.strikes(facingSouth, Vec3(0f, 0.4f, -0.08f), 0.045f))
+        assertFalse("out of reach", DominoPath.strikes(facingSouth, Vec3(0f, 0.4f, 0.15f), 0.045f))
+        assertFalse("on other ground", DominoPath.strikes(facingSouth, Vec3(0f, 0f, 0.08f), 0.045f))
+        // 13 cm away and turned 40 degrees off: it falls past, although it roughly faces the bell.
+        val turned = DominoPose(Vec3(0f, 0.4f, 0f), yawDegrees = 40f)
+        assertFalse(DominoPath.strikes(turned, Vec3(0f, 0.4f, 0.13f), 0.045f))
+    }
 }

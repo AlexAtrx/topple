@@ -43,14 +43,20 @@ internal class ClackSounds(private val parent: Entity) {
     fun clack(at: Vec3, strength: Float) {
         if (sinceLast < SHORTEST_GAP || !ready()) return
         sinceLast = 0f
+        val recording = next % RECORDINGS + 1
         val voice = voices[next]
         next = (next + 1) % voices.size
         runCatching {
+                val volume = QUIETEST + (1f - QUIETEST) * strength.coerceIn(0f, 1f)
+                val speed = 1f + (Random.nextFloat() - 0.5f) * SPEED_SPREAD
                 voice.entity.components[TransformComponent::class.java]?.setPosition(Vector3(at.x, at.y, at.z))
                 voice.player.stop()
-                voice.player.setVolume((QUIETEST + (1f - QUIETEST) * strength.coerceIn(0f, 1f)))
-                voice.player.setPlaybackSpeed(1f + (Random.nextFloat() - 0.5f) * SPEED_SPREAD)
-                if (voice.player.play()) played++
+                voice.player.setVolume(volume)
+                voice.player.setPlaybackSpeed(speed)
+                if (voice.player.play()) {
+                    played++
+                    Log.i(TAG, "clack $recording volume ${"%.2f".format(volume)} speed ${"%.3f".format(speed)}")
+                }
             }
             .onFailure { Log.w(TAG, "a clack did not play", it) }
     }

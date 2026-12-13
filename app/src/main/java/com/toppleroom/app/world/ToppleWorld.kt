@@ -256,15 +256,7 @@ class ToppleWorld {
     val reachesBell: Boolean
         get() {
             val at = bellAt ?: return false
-            return standing.any { footing ->
-                val pose = footing.pose
-                val toBell = Vec3(at.x - pose.base.x, 0f, at.z - pose.base.z)
-                val yaw = Math.toRadians(pose.yawDegrees.toDouble())
-                val facing = Vec3(sin(yaw).toFloat(), 0f, cos(yaw).toFloat())
-                kotlin.math.abs(pose.base.y - at.y) < DominoSpec.HEIGHT / 2f &&
-                    toBell.length <= DominoSpec.HEIGHT + BELL_REACH &&
-                    toBell.normalized().dot(facing) > FACING_THE_BELL
-            }
+            return standing.any { DominoPath.strikes(it.pose, at, BELL_REACH) }
         }
 
     /** How many seconds into the run the bell was rung, or null while it has not been. */
@@ -1552,9 +1544,6 @@ class ToppleWorld {
 
         /** How long after the bell the fanfare starts, in seconds. */
         const val FANFARE_DELAY = 0.35f
-
-        /** How squarely a domino must face the bell to strike it when it falls: the cosine of the angle. */
-        const val FACING_THE_BELL = 0.7f
 
         /** The guide trail: a dot this often along the way, in metres, clear of the start and the bell. */
         const val GUIDE_SPACING = 0.07f

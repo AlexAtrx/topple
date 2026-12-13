@@ -130,6 +130,28 @@ object DominoPath {
         return gapAhead * gapAhead + gapAside * gapAside <= radius * radius
     }
 
+    /**
+     * True when a domino standing at [pose], falling the way it faces, would strike a round thing
+     * of [radius] metres centred at [centre] on the same ground: the thing is ahead of it, close
+     * enough for the falling top to reach, and not so far to one side that the domino falls past.
+     */
+    fun strikes(pose: DominoPose, centre: Vec3, radius: Float): Boolean {
+        if (abs(pose.base.y - centre.y) >= DominoSpec.HEIGHT / 2f) return false
+        val yaw = Math.toRadians(pose.yawDegrees.toDouble())
+        val forwardX = sin(yaw).toFloat()
+        val forwardZ = cos(yaw).toFloat()
+        val dx = centre.x - pose.base.x
+        val dz = centre.z - pose.base.z
+        val ahead = dx * forwardX + dz * forwardZ
+        val aside = abs(dx * forwardZ - dz * forwardX)
+        return ahead > 0f &&
+            ahead <= DominoSpec.HEIGHT + radius - STRIKE_MARGIN &&
+            aside <= DominoSpec.WIDTH / 2f + radius - STRIKE_MARGIN
+    }
+
+    /** How far inside the exact reach a strike has to be, so that a near miss is not counted, in metres. */
+    private const val STRIKE_MARGIN = 0.005f
+
     /** How far a footprint facing [yawDegrees] extends from its centre in the direction ([ax], [az]). */
     private fun reachAlong(yawDegrees: Float, ax: Float, az: Float, along: Float, across: Float): Float {
         val yaw = Math.toRadians(yawDegrees.toDouble())
