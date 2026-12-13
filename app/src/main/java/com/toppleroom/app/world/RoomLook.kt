@@ -18,7 +18,7 @@ import com.pico.spatial.core.math.Vector3
  * Every scanned chunk of the room is also drawn, as an occluder: a copy of its mesh in a
  * material that leaves no colour behind, so the real room still shows, but fills the depth
  * buffer, so a piece drawn after it and further away is not drawn there. Three things about the
- * SDK's drawing decide how (each tried in the emulator, see CLAUDE.md):
+ * SDK's drawing decide how (each tried in the emulator):
  * - Opaque things are drawn before every see-through one, so the pieces use see-through
  *   materials at full opacity ([solidPbr], [solidUnlit]) to be drawn after the occluders.
  * - See-through things are drawn farthest first, by where their entity's origin is. Each

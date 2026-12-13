@@ -4,6 +4,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 D="$HERE/tools/dev.sh"
+# optional: a file that puts pico-cli and adb on the PATH
 ENV_FILE="${TOPPLE_ENV:-$HERE/../SpaceProgram/env.sh}"
 # shellcheck disable=SC1090
 [ -f "$ENV_FILE" ] && source "$ENV_FILE"

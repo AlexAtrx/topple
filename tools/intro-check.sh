@@ -6,8 +6,10 @@
 # usage: tools/intro-check.sh [room|board|all]
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# optional: a file that puts pico-cli and adb on the PATH
+ENV_FILE="${TOPPLE_ENV:-../SpaceProgram/env.sh}"
 # shellcheck disable=SC1090
-source "${TOPPLE_ENV:-../SpaceProgram/env.sh}"
+[ -f "$ENV_FILE" ] && source "$ENV_FILE"
 D=tools/dev.sh
 PLAN="$(mktemp -d)/plan.json"
 failed=0
